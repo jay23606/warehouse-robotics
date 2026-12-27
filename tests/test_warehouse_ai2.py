@@ -169,6 +169,45 @@ class TestInventoryManager(unittest.TestCase):
             self.assertGreaterEqual(len(inv2.recent_movements()), 3)
             inv2.close()
 
+    def test_short_pick_is_recorded_unverified(self) -> None:
+        inv = InventoryManager(available_nodes={"pick_1", "pick_2", "pick_3", "pick_4"})
+        inv.items["SKU-102"].quantity = 0
+        empty = inv.record_pickup_verification(
+            order_id="ord-empty", robot_id="amr_01", pickup_node="pick_1", sku="SKU-102", quantity=5, timestamp=1.0
+        )
+        self.assertIsNotNone(empty)
+        self.assertEqual(empty.delta, 0)
+        self.assertFalse(empty.verified, "empty shelf pick must not be verified")
+        self.assertIn("missing 5", empty.note)
+        self.assertFalse(inv.verification_status("ord-empty")["pickup_verified"])
+
+        inv.items["SKU-102"].quantity = 2
+        partial = inv.record_pickup_verification(
+            order_id="ord-partial", robot_id="amr_01", pickup_node="pick_1", sku="SKU-102", quantity=5, timestamp=2.0
+        )
+        self.assertIsNotNone(partial)
+        self.assertEqual(partial.delta, -2)
+        self.assertEqual(partial.quantity_after, 0)
+        self.assertFalse(partial.verified, "short pick must not be verified")
+        self.assertIn("missing 3", partial.note)
+
+        # Repeated call for the same order records nothing and does not touch stock.
+        self.assertIsNone(
+            inv.record_pickup_verification(
+                order_id="ord-partial", robot_id="amr_01", pickup_node="pick_1", sku="SKU-102", quantity=5, timestamp=3.0
+            )
+        )
+        self.assertEqual(inv.items["SKU-102"].quantity, 0)
+
+        inv.items["SKU-102"].quantity = 7
+        full = inv.record_pickup_verification(
+            order_id="ord-full", robot_id="amr_01", pickup_node="pick_1", sku="SKU-102", quantity=5, timestamp=4.0
+        )
+        self.assertIsNotNone(full)
+        self.assertEqual(full.delta, -5)
+        self.assertTrue(full.verified)
+        self.assertTrue(inv.verification_status("ord-full")["pickup_verified"])
+
 
 class TestTwinEngineAndScenarios(unittest.TestCase):
     def test_task_lifecycle_energy_and_inventory_verification(self) -> None:
