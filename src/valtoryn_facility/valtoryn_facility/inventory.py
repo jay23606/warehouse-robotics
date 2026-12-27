@@ -452,6 +452,9 @@ class InventoryManager:
         with self._lock:
             if order_id in self._verified_deliveries:
                 return None
+            # A short pick is not verified, so its delivery cannot be verified either.
+            if order_id in self._short_pickups:
+                return None
             resolved_sku = sku or self._verified_pickups.get(order_id) or self._short_pickups.get(order_id)
             item = self.items.get(resolved_sku.upper()) if resolved_sku else self.find_by_node(dropoff_node)
             if item is None:
