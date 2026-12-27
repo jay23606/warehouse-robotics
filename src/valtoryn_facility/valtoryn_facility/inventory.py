@@ -407,9 +407,9 @@ class InventoryManager:
             if item is None:
                 return None
             qty = max(1, int(quantity))
-            taken = min(qty, item.quantity)
+            taken = min(qty, max(0, item.quantity))
             missing = qty - taken
-            item.quantity = item.quantity - taken
+            item.quantity = max(0, item.quantity - taken)
             item.updated_at = round(timestamp, 3)
             self._persist_item(item)
             if missing:

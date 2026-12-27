@@ -24,6 +24,7 @@ from valtoryn_facility.api import OrderService, make_server
 from valtoryn_facility.coordinator import FleetCoordinator, OrderState, RobotState
 from valtoryn_facility.facility_model import load_facility
 from valtoryn_facility.inventory import InventoryManager
+from valtoryn_facility.inventory_ops import ReservationLedger
 from valtoryn_facility.pathfinding import (
     ObstacleManager,
     compare_algorithms,
@@ -208,6 +209,26 @@ class TestInventoryManager(unittest.TestCase):
         self.assertTrue(full.verified)
         self.assertTrue(inv.verification_status("ord-full")["pickup_verified"])
 
+        # Stock below zero (for example from an old database) counts as an empty shelf.
+        inv.items["SKU-102"].quantity = -3
+        negative = inv.record_pickup_verification(
+            order_id="ord-negative", robot_id="amr_01", pickup_node="pick_1", sku="SKU-102", quantity=5, timestamp=5.0
+        )
+        self.assertIsNotNone(negative)
+        self.assertEqual(negative.delta, 0)
+        self.assertEqual(inv.items["SKU-102"].quantity, 0)
+        self.assertIn("missing 5", negative.note)
+
+        # The customer-order path knows short picks too and does not deduct them again.
+        inv.items["SKU-102"].quantity = 7
+        self.assertIsNone(
+            ReservationLedger(inv).commit_pick(
+                order_id="co-1", sku="SKU-102", quantity=5, task_id="ord-partial",
+                robot_id="amr_01", location_node="pick_1", timestamp=6.0,
+            )
+        )
+        self.assertEqual(inv.items["SKU-102"].quantity, 7)
+
 
 class TestTwinEngineAndScenarios(unittest.TestCase):
     def test_task_lifecycle_energy_and_inventory_verification(self) -> None:
@@ -251,6 +272,20 @@ class TestTwinEngineAndScenarios(unittest.TestCase):
         total = twin.v2_state()["analytics"]["total_distance_m"]
         self.assertAlmostEqual(total, sum(trip_distances), delta=1.0)
         self.assertGreater(total, trip_distances[1])
+
+    def test_short_pick_is_shown_in_the_event_log(self) -> None:
+        _, service, sim, twin = _build_stack(4)
+        twin.inventory.items["SKU-102"].quantity = 0
+        twin.create_v2_task(pickup_node="pick_1", dropoff_node="drop_1", priority=2, sku="SKU-102")
+        for _ in range(280):
+            sim.step_once()
+            if service.coordinator.orders[0].state == OrderState.COMPLETED:
+                break
+        # The order still completes; only the record of the pick says what is missing.
+        self.assertEqual(service.coordinator.orders[0].state, OrderState.COMPLETED)
+        messages = [entry["message"] for entry in twin.v2_state()["events"]["activity"] if entry["kind"] == "inventory"]
+        self.assertTrue(any("pickup NOT verified" in m and "missing 1" in m for m in messages), messages)
+        self.assertFalse(any("verified pickup" in m for m in messages), messages)
 
     def test_dynamic_obstacle_reroutes_active_robot(self) -> None:
         _, service, sim, twin = _build_stack(2)

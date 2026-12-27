@@ -267,7 +267,9 @@ class ReservationLedger:
         qty = max(1, int(quantity))
         ts = round(timestamp, 3)
         with self.inventory._lock, self._lock:
-            if task_id and task_id in self.inventory._verified_pickups:
+            if task_id and (
+                task_id in self.inventory._verified_pickups or task_id in self.inventory._short_pickups
+            ):
                 return None
             rids = self._by_order.get(order_id, [])
             target: StockReservation | None = None
