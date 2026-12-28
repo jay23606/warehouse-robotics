@@ -17,6 +17,7 @@ import io
 import json
 import math
 import random
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -236,6 +237,92 @@ class UmbmarkTests(unittest.TestCase):
             result = umbmark.calibrate(p)
         self.assertAlmostEqual(result["kx"], 1.01, delta=0.01)
         self.assertAlmostEqual(result["a"], 1.005, delta=0.01)
+
+    def _calibrate_doc(self, doc: object) -> dict:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "runs.json"
+            p.write_text(json.dumps(doc), encoding="utf-8")
+            return umbmark.calibrate(p)
+
+    def test_plain_list_of_runs_matches_runs_object(self):
+        runs = self._make_runs(kx=1.02, ky=1.0, a=1.01)
+        self.assertEqual(self._calibrate_doc(runs), self._calibrate_doc({"runs": runs}))
+
+    def test_run_without_steps_rejected(self):
+        runs = self._make_runs(kx=1.0, ky=1.0, a=1.0)
+        runs[1]["steps"] = []
+        with self.assertRaisesRegex(ValueError, r"run 1 \('run1'\): .*non-empty"):
+            self._calibrate_doc({"runs": runs})
+
+    def test_run_without_movement_rejected(self):
+        runs = self._make_runs(kx=1.0, ky=1.0, a=1.0)
+        runs[1]["steps"] = [{"fwd": 0.0, "lat": 0.0, "dtheta": 0.0}] * 5
+        with self.assertRaisesRegex(ValueError, r"run 1 \('run1'\): .*no movement"):
+            self._calibrate_doc({"runs": runs})
+
+    def test_single_direction_movement_accepted(self):
+        for key in ("fwd", "lat", "dtheta"):
+            with self.subTest(key=key):
+                run = self._make_runs(kx=1.0, ky=1.0, a=1.0)[0]
+                run["steps"] = [{"fwd": 0.0, "lat": 0.0, "dtheta": 0.0, key: 0.1}]
+                self.assertEqual(self._calibrate_doc([run])["runs_used"], 1)
+
+    def test_values_that_are_not_finite_numbers_rejected(self):
+        bad_values = (math.nan, math.inf, -math.inf, None, True, "0.5", 10**400)
+        for section, key in (
+            ("steps", "fwd"), ("steps", "lat"), ("steps", "dtheta"),
+            ("initial_pose", "x"), ("actual_final", "theta"),
+        ):
+            for bad in bad_values:
+                with self.subTest(section=section, key=key, bad=str(bad)[:8]):
+                    run = self._make_runs(kx=1.0, ky=1.0, a=1.0)[0]
+                    target = run["steps"][3] if section == "steps" else run[section]
+                    target[key] = bad
+                    with self.assertRaisesRegex(
+                        ValueError, rf"run 0 \('run0'\).*'{key}' must be a finite number"
+                    ):
+                        self._calibrate_doc([run])
+
+    def test_malformed_structure_rejected(self):
+        good = self._make_runs(kx=1.0, ky=1.0, a=1.0)[0]
+        cases = {
+            "scalar document": 5,
+            "empty list": [],
+            "runs not a list": {"runs": {"a": good}},
+            "run not an object": [3],
+            "steps not a list": [{**good, "steps": {"fwd": 1.0}}],
+            "step not an object": [{**good, "steps": [1.0]}],
+            "step without dtheta": [{**good, "steps": [{"fwd": 1.0}]}],
+            "pose not an object": [{**good, "actual_final": [0, 0, 0]}],
+            "pose without theta": [{**good, "initial_pose": {"x": 0.0, "y": 0.0}}],
+        }
+        for name, doc in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self._calibrate_doc(doc)
+
+    def test_cli_reports_bad_input_on_one_line_with_exit_code_1(self):
+        good = self._make_runs(kx=1.0, ky=1.0, a=1.0)[0]
+        overflow = {**good, "steps": [{"fwd": 1e308, "dtheta": 0.0}] * 3}
+        inputs = {
+            "no steps": json.dumps([{**good, "steps": []}]),
+            "NaN": json.dumps([{**good, "steps": [{"fwd": math.nan, "dtheta": 0.0}]}]),
+            "overflow": json.dumps([overflow]),
+            "invalid JSON": "{",
+            "missing file": None,
+        }
+        for name, text in inputs.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as td:
+                src, out = Path(td) / "runs.json", Path(td) / "out.json"
+                if text is not None:
+                    src.write_text(text, encoding="utf-8")
+                proc = subprocess.run(
+                    [sys.executable, umbmark.__file__, str(src), "--out", str(out)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(proc.stdout, "")
+                self.assertRegex(proc.stderr, r"\Aerror: [^\n]+\n\Z")
+                self.assertFalse(out.exists())
 
 
 class CheckParamsTests(unittest.TestCase):
