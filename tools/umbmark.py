@@ -33,6 +33,11 @@ Input format (JSON)::
 
 ``steps`` are encoder-measured increments per control tick (metres,
 metres, radians). ``actual_final`` is the hand-measured final pose.
+A plain list of runs, without the ``runs`` key, is accepted too.
+
+A run without steps, a run without movement and a value that is not a
+finite number are refused, because the fit would return the ideal
+factors (1.0) or NaN for them.
 
 Evidence label: commissioning tool — consumes E2 component data
 (encoder logs + surveyed endpoints); outputs [CALC] parameters for the
@@ -49,6 +54,9 @@ import json
 import math
 import sys
 from pathlib import Path
+
+# Encoder increments up to this size (metres or radians) count as no movement.
+MIN_INCREMENT = 1e-9
 
 
 def wrap_angle(a: float) -> float:
@@ -163,26 +171,69 @@ def solve_linear(A: list[list[float]], b: list[float]) -> list[float] | None:
     return x
 
 
+def _check_finite(value: object, where: str, field: str) -> None:
+    """Refuse a field that is not a finite number (bools, blanks, strings, NaN/Inf)."""
+    if not isinstance(value, bool) and isinstance(value, (int, float)):
+        try:
+            if math.isfinite(value):
+                return
+        except OverflowError:  # JSON integers can be too large for a float
+            pass
+    raise ValueError(f"{where}: '{field}' must be a finite number")
+
+
+def _check_fields(obj: object, where: str, required: tuple[str, ...]) -> dict:
+    """Return obj if it is an object whose required fields are finite numbers."""
+    if not isinstance(obj, dict):
+        raise ValueError(f"{where}: expected an object, got {type(obj).__name__}")
+    for key in required:
+        if key not in obj:
+            raise ValueError(f"{where}: missing '{key}'")
+        _check_finite(obj[key], where, key)
+    return obj
+
+
+def _check_run(run: object, index: int) -> None:
+    """Refuse a run that cannot support a calibration, naming the run."""
+    where = f"run {index}"
+    if not isinstance(run, dict):
+        raise ValueError(f"{where}: expected an object, got {type(run).__name__}")
+    if "name" in run:
+        where += f" ({run['name']!r})"
+    for key in ("steps", "actual_final", "initial_pose"):
+        if key not in run:
+            raise ValueError(f"{where}: missing '{key}'")
+    for key in ("initial_pose", "actual_final"):
+        _check_fields(run[key], f"{where} {key}", ("x", "y", "theta"))
+
+    steps = run["steps"]
+    if not isinstance(steps, list) or not steps:
+        raise ValueError(f"{where}: 'steps' must be a non-empty list")
+    moved = False
+    for i, raw in enumerate(steps):
+        step = _check_fields(raw, f"{where} step {i}", ("fwd", "dtheta"))
+        lat = step.get("lat", 0.0)
+        _check_finite(lat, f"{where} step {i}", "lat")
+        moved = moved or any(abs(v) > MIN_INCREMENT for v in (step["fwd"], lat, step["dtheta"]))
+    if not moved:
+        raise ValueError(f"{where}: the steps contain no movement")
+
+
 def load_runs(path: Path) -> list[dict]:
-    doc = json.loads(path.read_text())
-    runs = doc.get("runs", doc if isinstance(doc, list) else None)
-    if not runs:
+    """Load runs from {"runs": [...]} or a plain list, refusing unusable ones."""
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    runs = doc.get("runs") if isinstance(doc, dict) else doc
+    if not isinstance(runs, list) or not runs:
         raise ValueError("input must contain a non-empty 'runs' list")
     for i, run in enumerate(runs):
-        for key in ("steps", "actual_final", "initial_pose"):
-            if key not in run:
-                raise ValueError(f"run {i} missing '{key}'")
-        for s in run["steps"]:
-            for k in ("fwd", "dtheta"):
-                if k not in s:
-                    raise ValueError(f"run {i} step missing '{k}'")
+        _check_run(run, i)
     return runs
 
 
 def calibrate(path: Path) -> dict:
     runs = load_runs(path)
     has_lat = any(
-        abs(s.get("lat", 0.0)) > 1e-9 for r in runs for s in r["steps"]
+        abs(s.get("lat", 0.0)) > MIN_INCREMENT for r in runs for s in r["steps"]
     )
     return solve(runs, estimate_ky=has_lat)
 
@@ -192,10 +243,14 @@ def main(argv: list[str]) -> int:
     ap.add_argument("input", type=Path, help="runs JSON file")
     ap.add_argument("--out", type=Path, help="write calibration JSON here")
     args = ap.parse_args(argv)
-    result = calibrate(args.input)
-    result["tool"] = "umbmark"
-    result["input"] = str(args.input)
-    text = json.dumps(result, indent=2)
+    try:
+        result = calibrate(args.input)
+        result["tool"] = "umbmark"
+        result["input"] = str(args.input)
+        # finite but huge inputs can still overflow in the fit
+        text = json.dumps(result, indent=2, allow_nan=False)
+    except (OSError, ValueError, OverflowError) as exc:
+        raise SystemExit(f"error: {exc}") from exc
     if args.out:
         args.out.write_text(text + "\n")
     else:
