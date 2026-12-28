@@ -1,14 +1,45 @@
-import { useState } from 'react';
-import { Download } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Download, Play } from 'lucide-react';
 import { api } from '../api';
 import { useTwinStore } from '../store';
 import { pct } from '../format';
+import type { BenchmarkComparisonRow, BenchmarkLiveAnalytics, BenchmarkReport } from '../types';
 
 export function AnalyticsPanel() {
   const state = useTwinStore((s) => s.state);
   const [windowFilter, setWindowFilter] = useState<'all' | '60s' | '300s'>('all');
   const [zoneFilter, setZoneFilter] = useState('');
   const [robotFilter, setRobotFilter] = useState('');
+  const [liveBench, setLiveBench] = useState<BenchmarkLiveAnalytics | null>(null);
+  const [reports, setReports] = useState<BenchmarkReport[]>([]);
+  const [comparison, setComparison] = useState<BenchmarkComparisonRow[]>([]);
+  const [benchBusy, setBenchBusy] = useState(false);
+
+  async function refreshBench() {
+    try {
+      const [la, rp] = await Promise.all([api.getBenchmarkAnalytics(), api.getBenchmarkReports()]);
+      setLiveBench(la);
+      setReports(rp.reports);
+    } catch {
+      /* ignore transient poll error */
+    }
+  }
+
+  useEffect(() => {
+    void refreshBench();
+  }, []);
+
+  async function handleCompare() {
+    setBenchBusy(true);
+    try {
+      const res = await api.compareBenchmarks();
+      setComparison(res.comparison);
+      await refreshBench();
+    } finally {
+      setBenchBusy(false);
+    }
+  }
+
   if (!state) return <div className="p-3 text-xs text-slate-400">Loading analytics…</div>;
 
   const an = state.analytics;
@@ -254,6 +285,99 @@ export function AnalyticsPanel() {
               ))}
             </tbody>
           </table>
+        </div>
+      </div>
+
+      {/* Phase 6: Digital Twin Bottlenecks & Energy/Idle Analytics */}
+      {liveBench && (
+        <div className="rounded-lg border border-cyan-500/25 bg-[#080d16] p-2.5">
+          <div className="mb-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
+            <span>Digital Twin Bottlenecks ({liveBench.bottleneck_count})</span>
+            <button type="button" onClick={() => void refreshBench()} className="text-[9px] text-slate-400 hover:text-cyan-200">
+              Refresh
+            </button>
+          </div>
+          <div className="mb-2 grid grid-cols-2 gap-1 font-mono text-[9px] text-slate-300">
+            <span>Completion: {liveBench.metrics.task_completion_rate_pct}%</span>
+            <span>Energy: {liveBench.metrics.total_energy_wh} Wh</span>
+            <span>Idle: {liveBench.metrics.robot_idle_time_s}s</span>
+            <span>Charging: {liveBench.metrics.charging_time_s}s</span>
+            <span>Wait Time: {liveBench.metrics.waiting_time_s}s</span>
+            <span>Delayed/Fail: {liveBench.metrics.failed_or_delayed_tasks}</span>
+          </div>
+          {liveBench.bottlenecks.length === 0 ? (
+            <div className="text-[10px] text-emerald-300">No active bottlenecks detected.</div>
+          ) : (
+            <div className="space-y-1">
+              {liveBench.bottlenecks.slice(0, 5).map((b, i) => (
+                <div key={i} className="rounded border border-slate-800 p-1.5 text-[9px]">
+                  <div className="flex justify-between font-mono">
+                    <span className={b.severity === 'high' ? 'text-rose-300' : b.severity === 'medium' ? 'text-amber-300' : 'text-sky-300'}>
+                      [{b.severity.toUpperCase()}] {b.kind} ({b.target})
+                    </span>
+                    <span className="text-slate-400">{b.metric_value}</span>
+                  </div>
+                  <div className="mt-0.5 text-slate-300">{b.explanation}</div>
+                  <div className="text-emerald-300/90">Fix: {b.improvement}</div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Phase 6: Simulation Benchmarking & Algorithm Comparison */}
+      <div className="rounded-lg border border-slate-800/90 bg-[#080d16] p-2.5">
+        <div className="mb-2 flex items-center justify-between gap-1">
+          <span className="text-[10px] font-semibold uppercase tracking-wider text-purple-300">
+            Simulation Benchmarking
+          </span>
+          <div className="flex gap-1">
+            <a href={api.benchmarkExportUrl('csv')} download="benchmark_reports.csv" className="rounded border border-slate-700 px-1.5 py-0.5 text-[9px] text-emerald-300 hover:border-emerald-400">
+              CSV
+            </a>
+            <a href={api.benchmarkExportUrl('json')} download="benchmark_reports.json" className="rounded border border-slate-700 px-1.5 py-0.5 text-[9px] text-cyan-300 hover:border-cyan-400">
+              JSON
+            </a>
+            <button
+              type="button"
+              disabled={benchBusy}
+              onClick={() => void handleCompare()}
+              className="inline-flex items-center gap-1 rounded bg-purple-600/80 px-2 py-0.5 text-[9px] font-semibold text-white hover:bg-purple-500 disabled:opacity-50"
+            >
+              <Play className="h-2.5 w-2.5" /> {benchBusy ? 'Running…' : 'Compare'}
+            </button>
+          </div>
+        </div>
+        {comparison.length > 0 && (
+          <div className="mb-2 overflow-auto">
+            <table className="w-full text-left font-mono text-[9px]">
+              <thead className="text-slate-500">
+                <tr>
+                  <th>#</th>
+                  <th>Config</th>
+                  <th>Rate</th>
+                  <th>Thr/hr</th>
+                  <th>Wh</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60 text-slate-300">
+                {comparison.map((c) => (
+                  <tr key={c.report_id}>
+                    <td>{c.rank}</td>
+                    <td className="text-cyan-300">{c.name}</td>
+                    <td>{c.completion_rate_pct}%</td>
+                    <td>{c.throughput_per_hr}</td>
+                    <td>{c.avg_energy_wh}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <div className="text-[9px] text-slate-400">
+          Simulation History ({reports.length} saved):{' '}
+          {reports.slice(0, 3).map((r) => `${r.name} (${r.completed_tasks}/${r.task_count})`).join(' · ') || 'Click Compare to run.'}
         </div>
       </div>
     </div>

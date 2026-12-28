@@ -14,6 +14,7 @@ from .api_common import API_PREFIX, ApiError
 from .api_handler_base import DASHBOARD_ASSETS, FleetApiHandlerBase
 from .api_routes_v1 import V1RoutesMixin
 from .api_routes_v2 import V2RoutesMixin
+from .api_routes_v2_benchmark import V2BenchmarkRoutesMixin
 
 
 WMS_DASHBOARD_FILE = Path(__file__).resolve().parents[3] / "tools" / "wms_dashboard.html"
@@ -21,7 +22,7 @@ WMS_DASHBOARD_FILE = Path(__file__).resolve().parents[3] / "tools" / "wms_dashbo
 _PREFIX = re.escape(API_PREFIX)
 
 
-class FleetApiHandler(V1RoutesMixin, V2RoutesMixin, FleetApiHandlerBase):
+class FleetApiHandler(V1RoutesMixin, V2RoutesMixin, V2BenchmarkRoutesMixin, FleetApiHandlerBase):
     """Handler for the fleet HTTP API."""
 
     ROUTES: tuple[tuple[str, str, str], ...] = (
@@ -40,6 +41,11 @@ class FleetApiHandler(V1RoutesMixin, V2RoutesMixin, FleetApiHandlerBase):
         # ---- 3D fleet view routes ----
         ("GET", rf"{_PREFIX}/v2/state$", "get_v2_state"),
         ("GET", rf"{_PREFIX}/v2/analytics$", "get_v2_analytics"),
+        ("GET", rf"{_PREFIX}/v2/benchmark/analytics$", "get_v2_benchmark_analytics"),
+        ("GET", rf"{_PREFIX}/v2/benchmark/reports$", "get_v2_benchmark_reports"),
+        ("POST", rf"{_PREFIX}/v2/benchmark/run$", "post_v2_benchmark_run"),
+        ("POST", rf"{_PREFIX}/v2/benchmark/compare$", "post_v2_benchmark_compare"),
+        ("GET", rf"{_PREFIX}/v2/benchmark/export$", "get_v2_benchmark_export"),
         ("POST", rf"{_PREFIX}/v2/sim/reset$", "post_v2_sim_reset"),
         ("POST", rf"{_PREFIX}/v2/auto-assign$", "post_v2_auto_assign"),
         ("POST", rf"{_PREFIX}/v2/robots/add$", "post_v2_robot_add"),

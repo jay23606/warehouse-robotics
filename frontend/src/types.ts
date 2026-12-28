@@ -738,6 +738,80 @@ export interface FleetIntelligenceSnapshot {
   assistant_mode: string;
 }
 
+export interface BenchmarkBottleneck {
+  kind: string;
+  severity: 'high' | 'medium' | 'low';
+  target: string;
+  metric_value: number;
+  threshold: number;
+  explanation: string;
+  improvement: string;
+}
+
+export interface BenchmarkReport {
+  report_id: string;
+  name: string;
+  algorithm: string;
+  total_sim_duration_s: number;
+  wall_time_ms: number;
+  robot_count: number;
+  task_count: number;
+  completed_tasks: number;
+  completion_rate_pct: number;
+  avg_task_completion_time_s: number;
+  total_throughput_per_hr: number;
+  avg_energy_consumption_wh: number;
+  robot_utilization_pct: number;
+  failure_count: number;
+  avg_travel_distance_m: number;
+  robot_idle_time_s: number;
+  charging_time_s: number;
+  waiting_time_s: number;
+  congestion_events: number;
+  bottleneck_count: number;
+  bottlenecks: BenchmarkBottleneck[];
+}
+
+export interface BenchmarkComparisonRow {
+  rank: number;
+  report_id: string;
+  name: string;
+  algorithm: string;
+  robot_count: number;
+  completed_tasks: number;
+  completion_rate_pct: number;
+  throughput_per_hr: number;
+  throughput_delta_vs_baseline: number;
+  avg_completion_time_s: number;
+  avg_energy_wh: number;
+  utilization_pct: number;
+  failure_count: number;
+  bottleneck_count: number;
+}
+
+export interface BenchmarkLiveAnalytics {
+  metrics: {
+    sim_duration_s: number;
+    robot_count: number;
+    total_tasks: number;
+    tasks_completed: number;
+    task_completion_rate_pct: number;
+    avg_task_completion_time_s: number;
+    robot_utilization_pct: number;
+    avg_travel_distance_m: number;
+    fleet_throughput_per_hr: number;
+    robot_idle_time_s: number;
+    charging_time_s: number;
+    total_energy_wh: number;
+    avg_energy_wh: number;
+    failed_or_delayed_tasks: number;
+    congestion_events: number;
+    waiting_time_s: number;
+  };
+  bottlenecks: BenchmarkBottleneck[];
+  bottleneck_count: number;
+}
+
 export const STATUS_COLORS: Record<RobotStatus, string> = {
   IDLE: '#64748b',
   ASSIGNED: '#38bdf8',
