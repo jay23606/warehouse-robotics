@@ -798,7 +798,7 @@ export interface BenchmarkLiveAnalytics {
     task_completion_rate_pct: number;
     avg_task_completion_time_s: number;
     robot_utilization_pct: number;
-    avg_travel_distance_m: number;
+    avg_travel_distance_m: number | null;
     fleet_throughput_per_hr: number;
     robot_idle_time_s: number;
     charging_time_s: number;

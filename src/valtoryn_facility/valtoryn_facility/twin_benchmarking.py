@@ -1,18 +1,24 @@
-"""Phase 6: Deterministic simulation benchmarking, algorithm comparison, and CSV/JSON exports."""
+"""Deterministic simulation benchmarking, strategy comparison, and CSV/JSON exports.
+
+Every strategy named in ``BenchmarkConfig`` is applied to the run. The coordinator plans each
+route with Dijkstra; ``congestion_astar`` also lets the fleet intelligence reroute robots around
+predicted congestion. A-star finds routes of the same cost as Dijkstra, so it is not an option here.
+"""
 from __future__ import annotations
 
 import csv
 import io
 import json
+import math
 import threading
 import time
 import uuid
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from .coordinator import FleetCoordinator
+from .coordinator import FleetCoordinator, Order
 from .dispatch import OrderRequest, RobotState
 from .facility_model import load_facility
 from .order_service import OrderService
@@ -25,6 +31,24 @@ from .twin_benchmark_analytics import (
 from .twin_core import DEFAULT_ROBOT_CAPS
 
 ROOT = Path(__file__).resolve().parents[3]
+FACILITIES = ROOT / "facilities"
+
+ALLOCATION_ALGORITHMS = ("weighted_intelligent", "baseline_nearest")
+ROUTING_ALGORITHMS = ("dijkstra", "congestion_astar")
+# Battery level below which an idle robot goes to charge. The coordinator gives no order to a
+# robot below 25 %, so "reactive_low" is just above that.
+CHARGE_THRESHOLDS = {"proactive": 0.35, "reactive_low": 0.27, "disabled": 0.0}
+TRAFFIC_STRATEGIES = ("deadlock_avoidance", "fifo_basic")
+START_BATTERIES = (0.92, 0.60, 0.33)  # different levels, so that charging strategies matter
+MAX_ROBOTS, MAX_TASKS, MAX_SIM_TIME_S, MAX_CONFIGS = 24, 200, 600.0, 8
+
+# A benchmark runs in the process that serves the fleet API: one at a time, for a limited time.
+BENCHMARK_SLOT = threading.Lock()
+HTTP_WALL_BUDGET_S = 120.0
+
+
+class BenchmarkBudgetError(RuntimeError):
+    """The benchmark used up its computing time; there is no partial result."""
 
 
 @dataclass(frozen=True)
@@ -35,115 +59,162 @@ class BenchmarkConfig:
     facility_path: str = "facilities/warehouse_ref.yaml"
     robot_count: int = 4
     task_count: int = 8
-    allocation_algorithm: str = "weighted_intelligent"  # weighted_intelligent | baseline_nearest
-    routing_algorithm: str = "astar"  # astar | dijkstra | congestion_astar
-    charging_strategy: str = "proactive"  # proactive | reactive_low | disabled
-    traffic_strategy: str = "deadlock_avoidance"  # deadlock_avoidance | fifo_basic
+    allocation_algorithm: str = "weighted_intelligent"  # one of ALLOCATION_ALGORITHMS
+    routing_algorithm: str = "dijkstra"  # one of ROUTING_ALGORITHMS
+    charging_strategy: str = "proactive"  # one of CHARGE_THRESHOLDS
+    traffic_strategy: str = "deadlock_avoidance"  # one of TRAFFIC_STRATEGIES
     sim_dt_s: float = 0.25
     max_sim_time_s: float = 180.0
-    seed: int = 42
+    seed: int = 42  # rotates which stations the first tasks use
+
+    def __post_init__(self) -> None:
+        for name, allowed in (
+            ("allocation_algorithm", ALLOCATION_ALGORITHMS),
+            ("routing_algorithm", ROUTING_ALGORITHMS),
+            ("charging_strategy", tuple(CHARGE_THRESHOLDS)),
+            ("traffic_strategy", TRAFFIC_STRATEGIES),
+        ):
+            if getattr(self, name) not in allowed:
+                raise ValueError(f"unknown {name} {getattr(self, name)!r}; expected one of {allowed}")
+        for name, low, high in (
+            ("robot_count", 1, MAX_ROBOTS),
+            ("task_count", 1, MAX_TASKS),
+            ("sim_dt_s", 0.05, 1.0),
+            ("max_sim_time_s", 1.0, MAX_SIM_TIME_S),
+        ):
+            value = getattr(self, name)
+            if not (math.isfinite(value) and low <= value <= high):
+                raise ValueError(f"{name} must be between {low} and {high}")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
 def _resolve_facility_path(raw_path: str) -> Path:
-    p = Path(raw_path)
-    if p.is_file():
-        return p
+    """Return a layout in ``facilities/``; the path can come from an HTTP request."""
     candidate = (ROOT / raw_path).resolve()
-    try:
-        candidate.relative_to(ROOT.resolve())
-    except ValueError as exc:
-        raise ValueError(f"facility_path escapes repository root: {raw_path!r}") from exc
-    if not candidate.is_file():
-        raise ValueError(f"facility_path not found: {raw_path!r}")
+    if not candidate.is_relative_to(FACILITIES.resolve()) or not candidate.is_file():
+        raise ValueError("facility_path must name a layout file in facilities/")
     return candidate
 
 
 def _station_pairs(facility: Any) -> list[tuple[str, str]]:
-    pickups = sorted(n.id for n in facility.nodes.values() if n.node_type == "pickup")
-    dropoffs = sorted(n.id for n in facility.nodes.values() if n.node_type == "dropoff")
+    stations = sorted(n.id for n in facility.nodes.values() if n.node_type == "station")
+    pickups = [n for n in stations if n.startswith("pick")]
+    dropoffs = [n for n in stations if n.startswith("drop")]
     if not pickups or not dropoffs:
-        all_nodes = sorted(facility.nodes)
-        if len(all_nodes) < 2:
-            raise ValueError("facility must contain at least 2 nodes")
-        return [(all_nodes[0], all_nodes[-1])]
+        # No station names its role: use one half as pickups and the other as dropoffs.
+        if len(stations) < 2:
+            raise ValueError("facility must contain at least 2 stations")
+        half = len(stations) // 2
+        pickups, dropoffs = stations[:half], stations[half:]
     pairs: list[tuple[str, str]] = []
     for i in range(max(len(pickups), len(dropoffs))):
         pairs.append((pickups[i % len(pickups)], dropoffs[i % len(dropoffs)]))
     return pairs
 
 
-def run_simulation_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
-    """Run one deterministic simulation benchmark and return a full report with KPIs & bottlenecks."""
+def _release_tasks(twin: Any, backlog: list[OrderRequest]) -> list[OrderRequest]:
+    """Give waiting tasks to free robots chosen by the allocator; return those still waiting."""
+    coord: FleetCoordinator = twin.service.coordinator
+    fleet = twin.intelligence
+    now = twin.now()
+    pending: list[Order] = coord.pending_orders()
+    unavailable = fleet._unavailable_robots() | {o.request.robot_id for o in pending}
+    waiting: list[OrderRequest] = []
+    for request in backlog:
+        # The coordinator rejects an order for a busy robot, so a task waits here for a free one.
+        if not any(r.available and rid not in unavailable for rid, r in coord.robots.items()):
+            waiting.append(request)
+            continue
+        choice = fleet.allocator.choose_robot(
+            request.order_id,
+            coord.robots,
+            pickup_node=request.pickup_node,
+            dropoff_node=request.dropoff_node,
+            priority=request.priority,
+            sim_time=now,
+            zone_congestion=fleet.predictor.predicted_zone_scores(),
+            unavailable_robots=unavailable,
+            blocked_nodes=set(coord.node_owner),
+            blocked_edges=set(coord.edge_owner),
+        )
+        if choice is None:
+            waiting.append(request)
+            continue
+        order = coord.submit(replace(request, robot_id=choice.robot_id), now)
+        order.created_at = 0.0  # every task exists from the start; the time in the backlog counts
+        unavailable.add(choice.robot_id)
+    return waiting
+
+
+def run_simulation_benchmark(
+    config: BenchmarkConfig, *, wall_budget_s: float | None = None
+) -> dict[str, Any]:
+    """Run one deterministic simulation benchmark and return a full report with KPIs & bottlenecks.
+
+    Raises ``BenchmarkBudgetError`` when the run needs more than ``wall_budget_s`` seconds.
+    """
     t_wall0 = time.perf_counter()
-    fac_path = _resolve_facility_path(config.facility_path)
-    facility = load_facility(fac_path)
+    facility = load_facility(_resolve_facility_path(config.facility_path))
 
     spawns = sorted(facility.nodes.values(), key=lambda n: (0 if n.node_type == "charging" else 1, n.id))
-    robot_count = max(1, min(24, int(config.robot_count)))
     robots: dict[str, RobotState] = {}
-    for i in range(robot_count):
+    for i in range(config.robot_count):
         rid = f"amr_{i + 1:02d}"
-        # Deterministic small battery offset so charging strategies differentiate cleanly.
-        bat = max(0.35, 0.92 - (i % 3) * 0.12)
         robots[rid] = RobotState(
             robot_id=rid,
             at_node=spawns[i % len(spawns)].id,
             capabilities=dict(DEFAULT_ROBOT_CAPS),
             available=True,
-            battery=bat,
+            battery=START_BATTERIES[i % len(START_BATTERIES)],
         )
 
-    resolve_deadlocks = config.traffic_strategy != "fifo_basic"
-    avoid_occupied = config.traffic_strategy == "deadlock_avoidance"
-    coord = FleetCoordinator(facility, robots, avoid_occupied_nodes=avoid_occupied)
-    if config.charging_strategy == "disabled":
-        coord.charge_threshold = 0.0
-    elif config.charging_strategy == "reactive_low":
-        coord.charge_threshold = 0.20
-    else:
-        coord.charge_threshold = 0.35
-
-    sim = LiveSimController(coord, dt=config.sim_dt_s, speed=1.0, resolve_deadlocks=resolve_deadlocks)
+    avoidance = config.traffic_strategy == "deadlock_avoidance"
+    coord = FleetCoordinator(
+        facility,
+        robots,
+        avoid_occupied_nodes=avoidance,
+        charge_threshold=CHARGE_THRESHOLDS[config.charging_strategy],
+    )
+    sim = LiveSimController(coord, dt=config.sim_dt_s, speed=1.0, resolve_deadlocks=avoidance)
     svc = OrderService(facility, coord, clock=sim.clock, sim_controller=sim)
     sim.attach_service(svc)
-    if hasattr(svc, "twin") and svc.twin is not None:
-        try:
-            svc.twin.set_routing_algorithm(config.routing_algorithm)
-        except ValueError:
-            pass
+    svc.twin.set_routing_algorithm(config.routing_algorithm)
+    svc.twin.intelligence.allocator.set_strategy(config.allocation_algorithm)
 
     pairs = _station_pairs(facility)
-    task_count = max(1, min(200, int(config.task_count)))
-    for idx in range(task_count):
-        pu, do = pairs[(idx + config.seed) % len(pairs)]
-        coord.submit(
-            OrderRequest(
-                order_id=f"bench-{idx + 1:04d}",
-                idempotency_key=f"bench:{config.name}:{idx + 1:04d}",
-                task_type="move_pallet",
-                required_capabilities=("navigation.autonomous", "traffic.route_following"),
-                pickup_node=pu,
-                dropoff_node=do,
-                priority=1 + (idx % 3),
-            )
+    backlog = [
+        OrderRequest(
+            order_id=f"bench-{idx + 1:04d}",
+            idempotency_key=f"bench:{idx + 1:04d}",
+            task_type="move_pallet",
+            required_capabilities=("navigation.autonomous", "traffic.route_following"),
+            pickup_node=pairs[(idx + config.seed) % len(pairs)][0],
+            dropoff_node=pairs[(idx + config.seed) % len(pairs)][1],
+            priority=1 + (idx % 3),
         )
+        for idx in range(config.task_count)
+    ]
+    backlog.sort(key=lambda request: -request.priority)
 
     collector = DigitalTwinCollector()
-    steps = max(1, int(config.max_sim_time_s / max(0.05, config.sim_dt_s)))
-    for step in range(steps):
+    for step in range(math.ceil(config.max_sim_time_s / config.sim_dt_s)):
+        if wall_budget_s is not None and time.perf_counter() - t_wall0 > wall_budget_s:
+            raise BenchmarkBudgetError(
+                "the benchmark needs too much computing time; use fewer robots, tasks or seconds"
+            )
+        if backlog:
+            backlog = _release_tasks(svc.twin, backlog)
         sim.step_once()
+        collector.track_distance(svc)
         if step % 4 == 0:
             collector.record_tick(svc)
-        an_now = coord.analytics()
-        done_now = int(an_now["orders"]["completed"]) + int(an_now["orders"]["failed"]) + int(an_now["orders"]["rejected"])
-        if done_now >= task_count:
+        if not backlog and not coord.unfinished_orders():
             break
     collector.record_tick(svc)
 
-    metrics = compute_performance_metrics(svc, collector)
+    metrics = compute_performance_metrics(svc, collector, waiting_tasks=len(backlog))
     bottlenecks = detect_bottlenecks(metrics)
     wall_ms = round((time.perf_counter() - t_wall0) * 1000.0, 2)
 
@@ -185,11 +256,32 @@ def run_simulation_benchmark(config: BenchmarkConfig) -> dict[str, Any]:
     }
 
 
-def compare_benchmarks(configs: list[BenchmarkConfig]) -> dict[str, Any]:
+def strategy_suite(**workload: Any) -> list[BenchmarkConfig]:
+    """A baseline and variants that each change one thing, so a difference has one cause."""
+    base = BenchmarkConfig(name="baseline", allocation_algorithm="baseline_nearest", **workload)
+    return [
+        base,
+        replace(base, name="weighted_allocation", allocation_algorithm="weighted_intelligent"),
+        replace(base, name="congestion_rerouting", routing_algorithm="congestion_astar"),
+        replace(base, name="reactive_charging", charging_strategy="reactive_low"),
+        replace(base, name="fifo_traffic", traffic_strategy="fifo_basic"),
+        replace(base, name="one_more_robot", robot_count=base.robot_count + 1),
+    ]
+
+
+def compare_benchmarks(
+    configs: list[BenchmarkConfig], *, wall_budget_s: float | None = None
+) -> dict[str, Any]:
     """Execute multiple benchmark configs and produce a ranked performance comparison."""
     if not configs:
         raise ValueError("at least one BenchmarkConfig is required")
-    reports = [run_simulation_benchmark(c) for c in configs]
+    if len({(c.facility_path, c.task_count, c.seed, c.max_sim_time_s) for c in configs}) > 1:
+        raise ValueError("compared configurations need the same facility, task count, seed and time limit")
+    t_wall0 = time.perf_counter()
+    reports = []
+    for config in configs:
+        left = None if wall_budget_s is None else wall_budget_s - (time.perf_counter() - t_wall0)
+        reports.append(run_simulation_benchmark(config, wall_budget_s=left))
     baseline = reports[0]
     ranked = sorted(
         reports,
@@ -258,13 +350,20 @@ _CSV_FIELDS = (
 )
 
 
+def _csv_cell(value: Any) -> Any:
+    """Keep text that starts like a formula from being evaluated by a spreadsheet."""
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + value
+    return value
+
+
 def export_report_csv(reports: list[dict[str, Any]]) -> str:
     """Export one or more benchmark reports as RFC-4180 CSV."""
     buf = io.StringIO()
     writer = csv.DictWriter(buf, fieldnames=_CSV_FIELDS, extrasaction="ignore")
     writer.writeheader()
     for rep in reports:
-        writer.writerow({k: rep.get(k, "") for k in _CSV_FIELDS})
+        writer.writerow({k: _csv_cell(rep.get(k, "")) for k in _CSV_FIELDS})
     return buf.getvalue()
 
 
@@ -275,9 +374,10 @@ class BenchmarkHistoryStore:
         self._lock = threading.Lock()
         self._reports: deque[dict[str, Any]] = deque(maxlen=maxlen)
 
-    def add(self, report: dict[str, Any]) -> None:
+    def add(self, *reports: dict[str, Any]) -> None:
+        """Add the reports of one run or comparison together; the newest is listed first."""
         with self._lock:
-            self._reports.appendleft(report)
+            self._reports.extendleft(reports)
 
     def list_reports(self, limit: int = 25) -> list[dict[str, Any]]:
         with self._lock:

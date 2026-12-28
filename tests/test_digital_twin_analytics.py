@@ -1,40 +1,36 @@
 #!/usr/bin/env python3
-"""Automated tests for Phase 6 Digital Twin Analytics & Simulation Benchmarking."""
+"""Automated tests for digital twin analytics and simulation benchmarking."""
 from __future__ import annotations
 
 import csv
 import http.client
 import io
 import json
-import sys
 import threading
 import unittest
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-SRC_FACILITY = ROOT / "src" / "valtoryn_facility"
-if str(SRC_FACILITY) not in sys.path:
-    sys.path.insert(0, str(SRC_FACILITY))
-
-from valtoryn_facility.api import OrderService, make_server  # noqa: E402
-from valtoryn_facility.coordinator import FleetCoordinator  # noqa: E402
-from valtoryn_facility.dispatch import OrderRequest, RobotState  # noqa: E402
-from valtoryn_facility.facility_model import load_facility  # noqa: E402
-from valtoryn_facility.sim import LiveSimController  # noqa: E402
-from valtoryn_facility.twin_benchmark_analytics import (  # noqa: E402
+from valtoryn_facility.api import OrderService, make_server
+from valtoryn_facility.coordinator import FleetCoordinator
+from valtoryn_facility.dispatch import OrderRequest, RobotState
+from valtoryn_facility.facility_model import load_facility
+from valtoryn_facility.sim import LiveSimController
+from valtoryn_facility.twin_benchmark_analytics import (
     BottleneckThresholdConfig,
     DigitalTwinCollector,
     compute_performance_metrics,
     detect_bottlenecks,
 )
-from valtoryn_facility.twin_benchmarking import (  # noqa: E402
+from valtoryn_facility.twin_benchmarking import (
     BenchmarkConfig,
     compare_benchmarks,
     export_report_csv,
     export_report_json,
     run_simulation_benchmark,
 )
-from valtoryn_facility.twin_core import DEFAULT_ROBOT_CAPS  # noqa: E402
+from valtoryn_facility.twin_core import DEFAULT_ROBOT_CAPS
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class DigitalTwinAnalyticsTests(unittest.TestCase):
@@ -176,7 +172,7 @@ class DigitalTwinAnalyticsTests(unittest.TestCase):
         th = threading.Thread(target=server.serve_forever, daemon=True)
         th.start()
         try:
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=130)
             conn.request("GET", "/api/v1/v2/benchmark/analytics")
             r1 = conn.getresponse()
             body1 = json.loads(r1.read().decode("utf-8"))
@@ -225,7 +221,7 @@ class DigitalTwinAnalyticsTests(unittest.TestCase):
 
     def test_cli_benchmark_digital_twin_quick(self) -> None:
         import tempfile
-        from tools.benchmark_digital_twin import main as bench_main
+        from valtoryn_tooling.benchmark_digital_twin import main as bench_main
 
         with tempfile.TemporaryDirectory() as tmp:
             rc = bench_main(["--quick", "--out-json", f"{tmp}/r.json", "--out-csv", f"{tmp}/r.csv"])

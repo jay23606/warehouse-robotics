@@ -55,7 +55,8 @@ class FacadeTests(unittest.TestCase):
     def test_the_handler_is_the_routes_on_top_of_the_http_plumbing(self):
         names = [c.__name__ for c in api.FleetApiHandler.__mro__]
         self.assertEqual(
-            names[:4], ["FleetApiHandler", "V1RoutesMixin", "V2RoutesMixin", "FleetApiHandlerBase"]
+            names[:5],
+            ["FleetApiHandler", "V1RoutesMixin", "V2RoutesMixin", "V2BenchmarkRoutesMixin", "FleetApiHandlerBase"],
         )
 
 
@@ -66,8 +67,8 @@ class RouteTableTests(unittest.TestCase):
                 self.assertTrue(callable(getattr(api.FleetApiHandler, name, None)), name)
 
     def test_the_route_table_has_the_expected_routes(self):
-        # 77 routes from the api.py split + 14 /v2/platform/* + 10 /v2/intelligence/* + 15 /v2/fulfillment/* + 4 reassignment + 2 traffic + 3 health + 3 charging routes.
-        self.assertEqual(len(api.FleetApiHandler.ROUTES), 128)
+        # 77 routes from the api.py split + 14 /v2/platform/* + 10 /v2/intelligence/* + 15 /v2/fulfillment/* + 4 reassignment + 2 traffic + 3 health + 3 charging + 5 benchmark routes.
+        self.assertEqual(len(api.FleetApiHandler.ROUTES), 133)
 
     def test_the_v1_and_v2_endpoint_methods_live_in_their_own_modules(self):
         from valtoryn_facility import api_routes_v1, api_routes_v2

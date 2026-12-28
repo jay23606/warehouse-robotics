@@ -1,8 +1,13 @@
-"""Phase 6: Digital Twin data collection, KPI calculation, and bottleneck detection."""
+"""Digital twin data collection, KPI calculation, and bottleneck detection."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any
+
+from .robot_lifecycle import (
+    EVENT_ROBOT_UNAVAILABLE,
+    EVENT_TASK_REASSIGNED,
+)
 
 
 @dataclass(frozen=True)
@@ -32,7 +37,7 @@ class TwinTelemetrySample:
     charging_robots: int
     congestion_events: int
     reassignments: int
-    navigation_failures: int
+    robot_failures: int
 
 
 @dataclass
@@ -40,51 +45,38 @@ class DigitalTwinCollector:
     """Collects structured simulation telemetry across ticks for benchmarking and analytics."""
 
     samples: list[TwinTelemetrySample] = field(default_factory=list)
-    _prev_nodes: dict[str, str] = field(default_factory=dict)
-    _prev_batteries: dict[str, float] = field(default_factory=dict)
     robot_distance_m: dict[str, float] = field(default_factory=dict)
-    robot_energy_wh: dict[str, float] = field(default_factory=dict)
     reassignment_events: int = 0
-    navigation_failures: int = 0
-    _seen_event_ids: set[str] = field(default_factory=set)
+    robot_failures: int = 0
+    _trips: dict[str, tuple[Any, float]] = field(default_factory=dict)
+    _events_read: int = 0
+
+    def track_distance(self, service: Any) -> None:
+        """Add up the distance driven. Call after every simulation step: each trip has its own mover."""
+        for rid, mover in service._sim_controller.simulator.movers.items():
+            trip, driven = self._trips.get(rid, (None, 0.0))
+            if trip is not mover:
+                driven = 0.0
+            self.robot_distance_m[rid] = self.robot_distance_m.get(rid, 0.0) + mover.distance - driven
+            self._trips[rid] = (mover, mover.distance)
 
     def record_tick(self, service: Any) -> TwinTelemetrySample:
         """Capture robot positions, batteries, tasks, charging, and traffic from ``OrderService``."""
         coord = service.coordinator
         an = coord.analytics()
         sim_time = float(an.get("now", 0.0))
-        edges = coord.facility.edges
 
         positions: dict[str, str] = {}
         batteries: dict[str, float] = {}
         for rid, robot in sorted(coord.robots.items()):
-            cur_node = str(robot.at_node)
-            prev_node = self._prev_nodes.get(rid)
-            if prev_node is not None and prev_node != cur_node:
-                step_m = _edge_distance(coord.facility, edges, prev_node, cur_node)
-                self.robot_distance_m[rid] = round(self.robot_distance_m.get(rid, 0.0) + step_m, 3)
-            self._prev_nodes[rid] = cur_node
-            positions[rid] = cur_node
+            positions[rid] = str(robot.at_node)
+            batteries[rid] = round(float(robot.battery), 4)
 
-            bat = float(robot.battery)
-            prev_bat = self._prev_batteries.get(rid)
-            if prev_bat is not None and bat < prev_bat:
-                # Software energy model: 100% battery ≈ 480 Wh nominal pack.
-                wh = (prev_bat - bat) * 480.0
-                self.robot_energy_wh[rid] = round(self.robot_energy_wh.get(rid, 0.0) + wh, 3)
-            self._prev_batteries[rid] = bat
-            batteries[rid] = round(bat, 4)
-
-        for ev in getattr(coord, "reassignment_events", []):
-            ev_id = str(ev.get("event_id") or f"{ev.get('timestamp')}:{ev.get('task_id')}:{ev.get('kind')}")
-            if ev_id in self._seen_event_ids:
-                continue
-            self._seen_event_ids.add(ev_id)
-            kind = str(ev.get("kind", ""))
-            if "REASSIGN" in kind or "REQUEUED" in kind:
-                self.reassignment_events += 1
-            if "NAV" in kind or "UNAVAILABLE" in kind or "INTERRUPTED" in kind:
-                self.navigation_failures += 1
+        # The coordinator only appends events, so everything after the last read is new.
+        for ev in coord.reassignment_events[self._events_read :]:
+            self.reassignment_events += ev.event_type == EVENT_TASK_REASSIGNED
+            self.robot_failures += ev.event_type == EVENT_ROBOT_UNAVAILABLE
+        self._events_read = len(coord.reassignment_events)
 
         orders = an["orders"]
         fleet = an["fleet"]
@@ -98,32 +90,24 @@ class DigitalTwinCollector:
             charging_robots=int(fleet["charging_robots"]),
             congestion_events=int(fleet["total_contention_events"]),
             reassignments=self.reassignment_events,
-            navigation_failures=self.navigation_failures,
+            robot_failures=self.robot_failures,
         )
         self.samples.append(sample)
         return sample
 
 
-def _edge_distance(facility: Any, edges: dict[str, Any], node_a: str, node_b: str) -> float:
-    for edge in edges.values():
-        if (edge.start_node == node_a and edge.end_node == node_b) or (
-            edge.start_node == node_b and edge.end_node == node_a
-        ):
-            return float(getattr(edge, "length_m", 2.0) or 2.0)
-    na = facility.nodes.get(node_a)
-    nb = facility.nodes.get(node_b)
-    if na is not None and nb is not None:
-        dx = float(getattr(na, "x", 0.0)) - float(getattr(nb, "x", 0.0))
-        dy = float(getattr(na, "y", 0.0)) - float(getattr(nb, "y", 0.0))
-        return max(1.0, (dx * dx + dy * dy) ** 0.5)
-    return 2.0
-
-
 def compute_performance_metrics(
     service: Any,
     collector: DigitalTwinCollector | None = None,
+    *,
+    waiting_tasks: int = 0,
 ) -> dict[str, Any]:
-    """Compute complete Phase 6 fleet performance KPIs from coordinator + collector."""
+    """Compute the fleet KPIs from the coordinator, the twin and the collector.
+
+    The caller holds the service lock when the simulation runs in another thread.
+    ``waiting_tasks`` are tasks that wait since the start and are not yet with the coordinator.
+    Distance needs a collector that saw every step; without one it is ``None``, not zero.
+    """
     coord = service.coordinator
     an = coord.analytics()
     orders = an["orders"]
@@ -131,31 +115,22 @@ def compute_performance_metrics(
     robots = an["robots"]
     window_s = max(0.0, float(an.get("window_s", 0.0)))
 
-    total_orders = int(orders["total"])
+    total_orders = int(orders["total"]) + waiting_tasks
     completed = int(orders["completed"])
     failed = int(orders["failed"]) + int(orders["rejected"])
-    pending = int(orders["pending"])
+    pending = int(orders["pending"]) + waiting_tasks
     completion_rate = round((completed / total_orders) * 100.0, 2) if total_orders > 0 else 0.0
 
-    # Gather travel distance & energy from collector + TwinEngine if available.
-    twin_metrics: dict[str, Any] = {}
-    if getattr(service, "twin", None) is not None:
-        try:
-            twin_metrics = service.twin.v2_analytics()
-        except Exception:
-            twin_metrics = {}
-
-    distances: dict[str, float] = dict(collector.robot_distance_m) if collector else {}
-    energies: dict[str, float] = dict(collector.robot_energy_wh) if collector else {}
-    for rc in twin_metrics.get("robot_comparison", []):
-        rid = str(rc.get("robot_id", ""))
-        if rid:
-            distances.setdefault(rid, float(rc.get("distance_m", 0.0)))
-            energies.setdefault(rid, float(rc.get("energy_wh", 0.0)))
+    # The twin's energy model is the one the dashboard shows, idle power included.
+    energies: dict[str, float] = {
+        str(rc["robot_id"]): float(rc["energy_wh"])
+        for rc in service.twin.v2_analytics()["robot_comparison"]
+    }
+    distances = collector.robot_distance_m if collector else None
 
     robot_count = max(1, len(robots))
-    total_distance = round(sum(distances.values()), 3)
-    avg_distance = round(total_distance / robot_count, 3)
+    total_distance = None if distances is None else round(sum(distances.values()), 3)
+    avg_distance = None if total_distance is None else round(total_distance / robot_count, 3)
     total_energy = round(sum(energies.values()), 3)
     avg_energy = round(total_energy / robot_count, 3)
 
@@ -179,7 +154,7 @@ def compute_performance_metrics(
                 "robot_id": rid,
                 "utilization_pct": float(rdata.get("utilization_pct", 0.0)),
                 "orders_completed": int(rdata.get("orders_completed", 0)),
-                "distance_m": round(distances.get(rid, 0.0), 3),
+                "distance_m": None if distances is None else round(distances.get(rid, 0.0), 3),
                 "energy_wh": round(energies.get(rid, 0.0), 3),
                 "busy_s": round(busy_s, 3),
                 "idle_s": round(idle_s, 3),
@@ -189,12 +164,8 @@ def compute_performance_metrics(
             }
         )
 
-    charging_summary = {}
-    if hasattr(coord, "charging_status"):
-        try:
-            charging_summary = coord.charging_status(an.get("now"))
-        except Exception:
-            charging_summary = {}
+    waits = float(orders["avg_queue_wait_s"]) * int(orders["total"]) + window_s * waiting_tasks
+    avg_queue_wait = round(waits / total_orders, 3) if total_orders else 0.0
 
     return {
         "sim_duration_s": round(window_s, 3),
@@ -218,11 +189,11 @@ def compute_performance_metrics(
         "delayed_or_pending_tasks": pending,
         "congestion_events": int(fleet["total_contention_events"]),
         "waiting_time_s": float(fleet["total_wait_s"]),
-        "avg_queue_wait_s": float(orders["avg_queue_wait_s"]),
+        "avg_queue_wait_s": avg_queue_wait,
         "active_deadlocks": int(fleet["active_deadlocks"]),
         "reassignment_events": collector.reassignment_events if collector else 0,
-        "navigation_failures": collector.navigation_failures if collector else 0,
-        "charging_stations": charging_summary.get("stations", []),
+        "robot_failures": collector.robot_failures if collector else 0,
+        "charging_stations": coord.charging_snapshot()["stations"],
         "robots": per_robot,
         "raw_bottlenecks": an["bottlenecks"],
     }

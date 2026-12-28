@@ -1,17 +1,23 @@
-"""HTTP route mixin for Phase 6 Digital Twin Analytics & Simulation Benchmarking."""
+"""HTTP route mixin for digital twin analytics and simulation benchmarking."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from . import twin_benchmarking
 from .api_common import ApiError, _float_value, _int_value
 from .twin_benchmark_analytics import compute_performance_metrics, detect_bottlenecks
 from .twin_benchmarking import (
     BENCHMARK_HISTORY,
+    BENCHMARK_SLOT,
+    MAX_CONFIGS,
+    BenchmarkBudgetError,
     BenchmarkConfig,
     compare_benchmarks,
     export_report_csv,
     export_report_json,
     run_simulation_benchmark,
+    strategy_suite,
 )
 
 if TYPE_CHECKING:
@@ -20,27 +26,54 @@ else:
     _Host = object
 
 
-def _parse_config(raw: dict[str, Any], default_name: str = "custom") -> BenchmarkConfig:
-    return BenchmarkConfig(
-        name=str(raw.get("name") or default_name)[:60],
-        facility_path=str(raw.get("facility_path") or "facilities/warehouse_ref.yaml"),
-        robot_count=_int_value(raw.get("robot_count", 4), "robot_count", low=1, high=24),
-        task_count=_int_value(raw.get("task_count", 8), "task_count", low=1, high=200),
-        allocation_algorithm=str(raw.get("allocation_algorithm") or "weighted_intelligent"),
-        routing_algorithm=str(raw.get("routing_algorithm") or "astar"),
-        charging_strategy=str(raw.get("charging_strategy") or "proactive"),
-        traffic_strategy=str(raw.get("traffic_strategy") or "deadlock_avoidance"),
-        sim_dt_s=_float_value(raw.get("sim_dt_s", 0.25), "sim_dt_s"),
-        max_sim_time_s=_float_value(raw.get("max_sim_time_s", 120.0), "max_sim_time_s"),
-        seed=_int_value(raw.get("seed", 42), "seed", low=0, high=1_000_000),
-    )
+def _parse_config(raw: Any, default_name: str = "custom") -> BenchmarkConfig:
+    if not isinstance(raw, dict):
+        raise ApiError(400, "INVALID_REQUEST", "each benchmark configuration must be an object")
+    values: dict[str, Any] = {"name": default_name, "max_sim_time_s": 120.0}
+    for key in (
+        "name",
+        "facility_path",
+        "allocation_algorithm",
+        "routing_algorithm",
+        "charging_strategy",
+        "traffic_strategy",
+    ):
+        if key in raw:
+            if not isinstance(raw[key], str) or not raw[key].strip():
+                raise ApiError(400, "INVALID_REQUEST", f"'{key}' must be a non-empty string")
+            values[key] = raw[key]
+    values["name"] = values["name"][:60]
+    for key in ("robot_count", "task_count"):
+        if key in raw:
+            values[key] = _int_value(raw[key], key)
+    if "seed" in raw:
+        values["seed"] = _int_value(raw["seed"], "seed", low=0, high=1_000_000)
+    for key in ("sim_dt_s", "max_sim_time_s"):
+        if key in raw:
+            values[key] = _float_value(raw[key], key)
+    return BenchmarkConfig(**values)
+
+
+def _run_benchmark(job: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Run one benchmark at a time and turn its errors into HTTP answers."""
+    if not BENCHMARK_SLOT.acquire(blocking=False):
+        raise ApiError(409, "BENCHMARK_BUSY", "another benchmark is running; try again when it is done")
+    try:
+        return job()
+    except BenchmarkBudgetError as exc:
+        raise ApiError(400, "BENCHMARK_TOO_LARGE", str(exc)) from exc
+    except ValueError as exc:
+        raise ApiError(400, "INVALID_REQUEST", str(exc)) from exc
+    finally:
+        BENCHMARK_SLOT.release()
 
 
 class V2BenchmarkRoutesMixin(_Host):
-    """Phase 6 Digital Twin Analytics & Benchmarking routes under ``/api/v1/v2/benchmark``."""
+    """Digital twin analytics and benchmarking routes under ``/api/v1/v2/benchmark``."""
 
     def get_v2_benchmark_analytics(self, match: Any, body: Any, query: Any) -> dict[str, Any]:
-        metrics = compute_performance_metrics(self.service)
+        with self.service._lock:  # one moment of one fleet, also while the simulation runs
+            metrics = compute_performance_metrics(self.service)
         bottlenecks = detect_bottlenecks(metrics)
         clean_metrics = {k: v for k, v in metrics.items() if k != "raw_bottlenecks"}
         return {
@@ -54,37 +87,35 @@ class V2BenchmarkRoutesMixin(_Host):
         return {"reports": reports, "count": len(reports)}
 
     def post_v2_benchmark_run(self, match: Any, body: Any, query: Any) -> tuple[int, dict[str, Any]]:
-        try:
-            cfg = _parse_config(body if isinstance(body, dict) else {})
-            report = run_simulation_benchmark(cfg)
-            BENCHMARK_HISTORY.add(report)
-            return 201, {"report": report}
-        except ValueError as exc:
-            raise ApiError(400, "INVALID_REQUEST", str(exc)) from exc
+        report = _run_benchmark(
+            lambda: run_simulation_benchmark(
+                _parse_config(body), wall_budget_s=twin_benchmarking.HTTP_WALL_BUDGET_S
+            )
+        )
+        BENCHMARK_HISTORY.add(report)
+        return 201, {"report": report}
 
     def post_v2_benchmark_compare(self, match: Any, body: Any, query: Any) -> dict[str, Any]:
-        raw_cfgs = body.get("configs") if isinstance(body, dict) else None
-        if not isinstance(raw_cfgs, list) or not raw_cfgs:
-            cfgs = [
-                BenchmarkConfig(name="baseline_nearest", allocation_algorithm="baseline_nearest", routing_algorithm="dijkstra", traffic_strategy="fifo_basic", robot_count=3, task_count=6),
-                BenchmarkConfig(name="weighted_astar", allocation_algorithm="weighted_intelligent", routing_algorithm="astar", traffic_strategy="deadlock_avoidance", robot_count=3, task_count=6),
-                BenchmarkConfig(name="congestion_scaled", allocation_algorithm="weighted_intelligent", routing_algorithm="congestion_astar", traffic_strategy="deadlock_avoidance", robot_count=4, task_count=6),
-            ]
-        else:
-            try:
-                cfgs = [_parse_config(item, default_name=f"cfg_{i + 1}") for i, item in enumerate(raw_cfgs[:8])]
-            except (TypeError, ValueError) as exc:
-                raise ApiError(400, "INVALID_REQUEST", str(exc)) from exc
-        try:
-            suite = compare_benchmarks(cfgs)
-        except ValueError as exc:
-            raise ApiError(400, "INVALID_REQUEST", str(exc)) from exc
-        for rep in suite["reports"]:
-            BENCHMARK_HISTORY.add(rep)
+        def job() -> dict[str, Any]:
+            if "configs" not in body:
+                cfgs = strategy_suite(
+                    facility_path="facilities/warehouse_ai2.yaml", robot_count=4, task_count=8, sim_dt_s=0.5
+                )
+            else:
+                raw = body["configs"]
+                if not isinstance(raw, list) or not 1 <= len(raw) <= MAX_CONFIGS:
+                    raise ValueError(f"'configs' must be a list of 1 to {MAX_CONFIGS} configurations")
+                cfgs = [_parse_config(item, default_name=f"cfg_{i + 1}") for i, item in enumerate(raw)]
+            return compare_benchmarks(cfgs, wall_budget_s=twin_benchmarking.HTTP_WALL_BUDGET_S)
+
+        suite = _run_benchmark(job)
+        BENCHMARK_HISTORY.add(*suite["reports"])
         return suite
 
     def get_v2_benchmark_export(self, match: Any, body: Any, query: Any) -> None:
         fmt = query.get("format", ["json"])[0].strip().lower()
+        if fmt not in ("csv", "json"):
+            raise ApiError(400, "INVALID_REQUEST", "'format' must be csv or json")
         reports = BENCHMARK_HISTORY.list_reports(limit=25)
         if fmt == "csv":
             payload = export_report_csv(reports).encode("utf-8")

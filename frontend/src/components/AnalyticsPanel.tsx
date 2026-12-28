@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Download, Play } from 'lucide-react';
 import { api } from '../api';
 import { useTwinStore } from '../store';
@@ -14,14 +14,20 @@ export function AnalyticsPanel() {
   const [reports, setReports] = useState<BenchmarkReport[]>([]);
   const [comparison, setComparison] = useState<BenchmarkComparisonRow[]>([]);
   const [benchBusy, setBenchBusy] = useState(false);
+  const [refreshError, setRefreshError] = useState('');
+  const [compareError, setCompareError] = useState('');
+  const refreshSeq = useRef(0);
 
   async function refreshBench() {
+    const seq = ++refreshSeq.current;
     try {
       const [la, rp] = await Promise.all([api.getBenchmarkAnalytics(), api.getBenchmarkReports()]);
+      if (seq !== refreshSeq.current) return; // a newer refresh has started
       setLiveBench(la);
       setReports(rp.reports);
-    } catch {
-      /* ignore transient poll error */
+      setRefreshError('');
+    } catch (err) {
+      if (seq === refreshSeq.current) setRefreshError(err instanceof Error ? err.message : String(err));
     }
   }
 
@@ -31,10 +37,14 @@ export function AnalyticsPanel() {
 
   async function handleCompare() {
     setBenchBusy(true);
+    setCompareError('');
     try {
       const res = await api.compareBenchmarks();
       setComparison(res.comparison);
       await refreshBench();
+    } catch (err) {
+      setComparison([]);
+      setCompareError(err instanceof Error ? err.message : String(err));
     } finally {
       setBenchBusy(false);
     }
@@ -288,7 +298,16 @@ export function AnalyticsPanel() {
         </div>
       </div>
 
-      {/* Phase 6: Digital Twin Bottlenecks & Energy/Idle Analytics */}
+      {refreshError && (
+        <div role="alert" className="flex justify-between rounded-lg border border-rose-500/40 p-2 text-[10px] text-rose-300">
+          <span>Bottlenecks could not be loaded: {refreshError}</span>
+          <button type="button" onClick={() => void refreshBench()} className="underline">
+            Retry
+          </button>
+        </div>
+      )}
+
+      {/* Digital twin bottlenecks, energy and idle time */}
       {liveBench && (
         <div className="rounded-lg border border-cyan-500/25 bg-[#080d16] p-2.5">
           <div className="mb-1.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-cyan-300">
@@ -326,7 +345,7 @@ export function AnalyticsPanel() {
         </div>
       )}
 
-      {/* Phase 6: Simulation Benchmarking & Algorithm Comparison */}
+      {/* Simulation benchmark comparison */}
       <div className="rounded-lg border border-slate-800/90 bg-[#080d16] p-2.5">
         <div className="mb-2 flex items-center justify-between gap-1">
           <span className="text-[10px] font-semibold uppercase tracking-wider text-purple-300">
@@ -349,6 +368,11 @@ export function AnalyticsPanel() {
             </button>
           </div>
         </div>
+        {compareError && (
+          <div role="alert" className="mb-2 text-[10px] text-rose-300">
+            Comparison failed: {compareError}
+          </div>
+        )}
         {comparison.length > 0 && (
           <div className="mb-2 overflow-auto">
             <table className="w-full text-left font-mono text-[9px]">
