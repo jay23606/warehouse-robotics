@@ -439,7 +439,11 @@ def evaluate(
             if e3_aisle is None:
                 missing_side.append("E3 report has no usable min_aisle_width_m")
             if site_aisle is None:
-                missing_side.append("site record has no usable min_aisle_width_m")
+                site_raw = site_domain.get("min_aisle_width_m")
+                if site_raw is None:
+                    missing_side.append("site record has no min_aisle_width_m")
+                else:
+                    missing_side.append(f"site min_aisle_width_m is not a finite number: {site_raw!r}")
             not_checked.append("aisle width not checked: " + "; ".join(missing_side))
 
         if site_floors and site_payload is not None and site_speed is not None:
