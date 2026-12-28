@@ -219,6 +219,11 @@ All endpoints are served under `/api/v1/v2`:
 | `POST` | `/api/v1/v2/assistant` | Execute natural-language command via local rule-based parser |
 | `GET/POST` | `/api/v1/v2/scenarios` (`/run`) | List or launch any of the 7 predefined warehouse scenarios |
 | `GET` | `/api/v1/v2/analytics/export` | Download RFC-4180 CSV analytics report |
+| `GET` | `/api/v1/v2/benchmark/analytics` | Key figures and bottlenecks of the running fleet |
+| `GET` | `/api/v1/v2/benchmark/reports` | The newest 25 benchmark reports |
+| `GET` | `/api/v1/v2/benchmark/export` | Benchmark reports as JSON or CSV (`?format=csv`) |
+| `POST` | `/api/v1/v2/benchmark/run` | Run one simulated configuration (`operator` scope); [limits](../engineering/DIGITAL_TWIN_ANALYTICS.md#http-routes) |
+| `POST` | `/api/v1/v2/benchmark/compare` | Compare configurations on the same workload (`operator` scope) |
 | `GET` | `/api/v1/v2/replay/frames` | Historical replay frames for timeline scrubbing |
 | `GET/POST/DELETE` | `/api/v1/v2/snapshots` (`/{id}`, `/{id}/restore`) | Save, list, restore, and delete full simulation snapshots |
 | `GET/POST` | `/api/v1/v2/coordination` (`/reassign`) | Intersection tokens, predicted conflicts, simulated message log & reassignment |
