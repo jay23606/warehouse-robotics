@@ -1,5 +1,8 @@
 import type {
   AlgorithmMode,
+  BenchmarkComparisonRow,
+  BenchmarkLiveAnalytics,
+  BenchmarkReport,
   CoordinationSnapshot,
   CrossWarehouseReport,
   CustomerOrder,
@@ -279,4 +282,27 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ available }),
     }),
+  getBenchmarkAnalytics: () => request<BenchmarkLiveAnalytics>('/v2/benchmark/analytics'),
+  getBenchmarkReports: () => request<{ reports: BenchmarkReport[]; count: number }>('/v2/benchmark/reports'),
+  runBenchmark: (body: {
+    name?: string;
+    robot_count?: number;
+    task_count?: number;
+    allocation_algorithm?: string;
+    routing_algorithm?: string;
+    charging_strategy?: string;
+    traffic_strategy?: string;
+  }) => request<{ report: BenchmarkReport }>('/v2/benchmark/run', { method: 'POST', body: JSON.stringify(body) }),
+  compareBenchmarks: (configs?: Record<string, unknown>[]) =>
+    request<{
+      suite_id: string;
+      baseline_name: string;
+      winner_name: string;
+      comparison: BenchmarkComparisonRow[];
+      reports: BenchmarkReport[];
+    }>('/v2/benchmark/compare', {
+      method: 'POST',
+      body: JSON.stringify(configs ? { configs } : {}),
+    }),
+  benchmarkExportUrl: (format: 'csv' | 'json') => `${BASE}/v2/benchmark/export?format=${format}`,
 };

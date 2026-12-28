@@ -112,6 +112,7 @@ Robot geometry, drivetrain parameters, and component choices include estimates a
 | [Traffic coordination](docs/engineering/TRAFFIC_COORDINATION.md) | Wait-for deadlock detection, time-aware reservations, starvation prevention, and benchmark |
 | [Predictive fleet health](docs/engineering/PREDICTIVE_HEALTH.md) | Health telemetry normalization, scoring, anomaly detection, maintenance workflow, and benchmark |
 | [Charging scheduling](docs/engineering/CHARGING_SCHEDULING.md) | Battery monitoring, energy estimation, station/queue scheduling, and simulation |
+| [Digital Twin analytics & benchmarking](docs/engineering/DIGITAL_TWIN_ANALYTICS.md) | Digital twin telemetry collector, KPIs, bottleneck detection, and CSV/JSON benchmarking |
 | [Web interfaces and API](docs/architecture/WEB_INTERFACES_AND_API.md) | The three web pages and the `/api/v1/v2` endpoints |
 | [Language and runtime strategy](docs/architecture/LANGUAGE_AND_RUNTIME_STRATEGY.md) | Languages, runtimes and migrations under consideration (proposed, ADR-017) |
 | [Hardware abstraction](docs/architecture/HARDWARE_ABSTRACTION.md) | ROS 2 hardware boundary and backend status |

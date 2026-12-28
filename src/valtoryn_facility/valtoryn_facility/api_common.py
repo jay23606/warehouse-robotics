@@ -62,7 +62,7 @@ def _float_value(value: Any, name: str) -> float:
         raise _bad_request(f"'{name}' must be a number")
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise _bad_request(f"'{name}' must be a number") from None
     if not math.isfinite(number):
         raise _bad_request(f"'{name}' must be a finite number")
