@@ -122,6 +122,8 @@ ROUTE_SCOPES = {
     # maintenance, snapshots and the assistant (which can issue all of the above).
     # Same scope as post_sim_control; a robot gateway credential must never reach these.
     "post_v2_sim_reset": (OPERATOR_SCOPE,),
+    "post_v2_benchmark_run": (OPERATOR_SCOPE,),
+    "post_v2_benchmark_compare": (OPERATOR_SCOPE,),
     "post_v2_robot_add": (OPERATOR_SCOPE,),
     "post_v2_robot_remove": (OPERATOR_SCOPE,),
     "post_v2_robot_estop": (OPERATOR_SCOPE,),
