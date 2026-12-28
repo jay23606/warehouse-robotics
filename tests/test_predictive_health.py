@@ -344,6 +344,60 @@ class PredictiveHealthCoordinatorTests(unittest.TestCase):
         self.assertEqual(coord.robot_lifecycle_state("amr_01"), RobotLifecycleState.AVAILABLE)
 
 
+class HealthRestrictionEvidenceTests(unittest.TestCase):
+    """A restriction is lifted only when the signal that caused it is reported as normal."""
+
+    def setUp(self) -> None:
+        self.coord = FleetCoordinator(load_facility(), build_fleet())
+        self.coord.record_health_telemetry(RobotHealthSample(robot_id="amr_01", timestamp=1.0, motor_temp_c=90.0))
+        self.assertIs(self.coord.robot_health_status("amr_01"), HealthStatus.CRITICAL)
+
+    def test_a_sample_without_the_failing_signal_keeps_the_restriction(self) -> None:
+        result = self.coord.record_health_telemetry(
+            RobotHealthSample(robot_id="amr_01", timestamp=2.0, battery_pct=95.0)
+        )
+        self.assertIs(self.coord.robot_health_status("amr_01"), HealthStatus.CRITICAL)
+        self.assertIn("amr_01", self.coord._health_restricted_robots())
+        self.assertIn("motor_temp_c", result["assessment"]["missing_signals"])
+        self.assertTrue(any("last reported value" in r for r in result["assessment"]["reasons"]))
+
+    def test_a_normal_reading_of_the_failing_signal_lifts_the_restriction(self) -> None:
+        self.coord.record_health_telemetry(RobotHealthSample(robot_id="amr_01", timestamp=2.0, battery_pct=95.0))
+        self.coord.record_health_telemetry(RobotHealthSample(robot_id="amr_01", timestamp=3.0, motor_temp_c=35.0))
+        self.assertIs(self.coord.robot_health_status("amr_01"), HealthStatus.HEALTHY)
+
+    def test_the_restriction_survives_a_restart_and_a_partial_sample(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            save_state(self.coord, path)
+            restored = load_state(self.coord.facility, path)
+        restored.record_health_telemetry(RobotHealthSample(robot_id="amr_01", timestamp=2.0, battery_pct=95.0))
+        self.assertIs(restored.robot_health_status("amr_01"), HealthStatus.CRITICAL)
+
+    def test_a_sample_without_any_signal_is_refused(self) -> None:
+        with self.assertRaises(ValueError):
+            self.coord.record_health_telemetry(RobotHealthSample(robot_id="amr_01", timestamp=2.0))
+        self.assertIs(self.coord.robot_health_status("amr_01"), HealthStatus.CRITICAL)
+
+    def test_metadata_must_be_a_small_mapping(self) -> None:
+        for bad in ([1], "text", {"blob": "x" * 5000}, {"x": object()}):
+            with self.subTest(bad=str(bad)[:20]), self.assertRaises(ValueError):
+                RobotHealthSample.from_dict(
+                    {"robot_id": "amr_01", "timestamp": 1.0, "battery_pct": 50.0, "metadata": bad}
+                )
+
+    def test_forgetting_a_robot_drops_its_health_and_maintenance_state(self) -> None:
+        self.coord.start_robot_maintenance("amr_01", 2.0)
+        self.coord.health_engine.forget_robot("amr_01")
+        self.assertNotIn("amr_01", self.coord._health_restricted_robots())
+        self.assertIsNone(self.coord.health_engine.store.latest("amr_01"))
+
+    def test_scheduled_jobs_are_bounded(self) -> None:
+        for i in range(400):
+            self.coord.schedule_robot_maintenance("amr_01", "inspection", "", float(i))
+        self.assertLessEqual(len(self.coord.health_engine.to_dict()["scheduled"]), 200)
+
+
 class PredictiveHealthApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self.facility = load_facility()
@@ -394,6 +448,10 @@ class PredictiveHealthApiTests(unittest.TestCase):
         )
         self.assertEqual(st, 200)
         self.assertEqual(body["result"]["assessment"]["status"], "CRITICAL")
+
+        for bad in ({}, {"metadata": {"blob": "x" * 5000}, "battery_pct": 50.0}):
+            st, err = self._req("POST", "/robots/amr_01/health", bad, token=OP_CRED.token)
+            self.assertEqual((st, err["error"]["code"]), (400, "INVALID_REQUEST"))
 
         st, snap = self._req("GET", "/health/fleet", token=WMS_CRED.token)
         self.assertEqual(st, 200)

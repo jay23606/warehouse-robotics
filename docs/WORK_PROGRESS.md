@@ -12,8 +12,11 @@ Everything before 12 December 2026 is in the [archived log](archive/WORK_PROGRES
 - Phase numbers of old plans were removed from code, configuration and tests, and a test keeps them out ([#415](https://github.com/valtoryn/warehouse-robotics/issues/415)). The field `phase5_closure` of the site pilot file keeps its name, so existing files stay valid.
 - Paused robots no longer get new orders ([#278](https://github.com/valtoryn/warehouse-robotics/issues/278)). This came with [#393](https://github.com/valtoryn/warehouse-robotics/pull/393) and was checked again today.
 
-## 2026-12-28: contributor changes
+## 2026-12-28: fleet coordination and contributor changes
 
+- panditbhavik15 added task reassignment ([#460](https://github.com/valtoryn/warehouse-robotics/pull/460)), deadlock recovery ([#461](https://github.com/valtoryn/warehouse-robotics/pull/461)), robot health ([#462](https://github.com/valtoryn/warehouse-robotics/pull/462)) and charging stations with a queue ([#463](https://github.com/valtoryn/warehouse-robotics/pull/463)). The measurements are in the linked documents of the [changelog](../CHANGELOG.md); all of them come from software simulation.
+- The review of #462 and #463 found defects that were fixed before the merge. The two that mattered most: a health report without the failing signal returned a critical robot to dispatch, and a robot on its way to a charger could lose the lane it was driving in.
+- Still open: maintenance started through `/api/v1/health/maintenance` and maintenance in the 3D fleet view are two separate records.
 - xxyy2024 made the inventory refuse an SKU that already exists; before, the stored item was overwritten ([#456](https://github.com/valtoryn/warehouse-robotics/pull/456)).
 - h55n made the self-check of the API server work with TLS and the start message show the options in use ([#452](https://github.com/valtoryn/warehouse-robotics/pull/452)). This closes audit finding `PY-13`.
 - xxyy2024 fixed connection resets on macOS when many requests arrive at once ([#360](https://github.com/valtoryn/warehouse-robotics/pull/360)), and improved the test for it. The macOS item of [#306](https://github.com/valtoryn/warehouse-robotics/issues/306) is done; the Windows items are open.

@@ -204,7 +204,8 @@ class OrderFlowMixin(_Host):
                     offline=self.offline,
                     occupied_nodes=occupied,
                     paused=self.paused,
-                    health_restricted=health_blocked | energy_blocked,
+                    health_restricted=health_blocked,
+                    energy_restricted=energy_blocked,
                     score_penalties=self._health_dispatch_penalties(),
                 )
                 if (
@@ -223,7 +224,7 @@ class OrderFlowMixin(_Host):
                 energy_blocked.add(assignment.robot_id)
             if isinstance(assignment, Rejection) and energy_blocked:
                 self._energy_blocked_robots.update(energy_blocked)
-                order.queue_detail = f"INSUFFICIENT_ENERGY: {assignment.detail}"
+                order.queue_detail = assignment.detail
                 order.history.append(f"t={t:.2f} queued: insufficient energy on {sorted(energy_blocked)}")
                 continue
             if isinstance(assignment, Rejection):

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import time
 from collections import Counter
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from .coordinator_models import TERMINAL_STATES, Order, OrderState, RobotHold
 from .dispatch import Assignment
@@ -171,7 +171,7 @@ class ReassignmentMixin(_Host):
                     )
                     detections.append({"kind": FailureKind.HEARTBEAT_TIMEOUT.value, **res})
 
-        for event in self._stall_detector.check(self, now):
+        for event in self._stall_detector.check(cast(Any, self), now):
             if event.kind != STALLED or self.robot_lifecycle_state(event.robot_id) is RobotLifecycleState.UNAVAILABLE:
                 continue
             res = self.mark_robot_unavailable(

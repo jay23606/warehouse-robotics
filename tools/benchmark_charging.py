@@ -10,16 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 from pathlib import Path
-
-REPO = Path(__file__).resolve().parents[1]
-if str(REPO) not in sys.path:
-    sys.path.insert(0, str(REPO))
-for pkg in ("valtoryn_facility", "valtoryn_drive", "valtoryn_lifecycle", "valtoryn_safety"):
-    p = str(REPO / "src" / pkg)
-    if p not in sys.path:
-        sys.path.insert(0, p)
 
 from valtoryn_facility.battery_energy import BatteryConfig
 from valtoryn_facility.charging_scheduler import ChargingSchedulerConfig
@@ -28,6 +19,8 @@ from valtoryn_facility.dispatch import Capability, OrderRequest, RobotState
 from valtoryn_facility.facility_model import load_facility
 from valtoryn_facility.sim import FleetSimulator
 from valtoryn_tooling.run_fleet_sim import MOVE_CAPABILITIES
+
+REPO = Path(__file__).resolve().parents[1]
 
 
 def run_scenario(*, robots_n: int = 4, stations_n: int = 2, orders_n: int = 8) -> dict:

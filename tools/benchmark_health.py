@@ -15,19 +15,9 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
 import time
 from pathlib import Path
 from typing import Any
-
-REPO = Path(__file__).resolve().parents[1]
-if str(REPO) not in sys.path:
-    sys.path.insert(0, str(REPO))
-for pkg in ("valtoryn_facility", "valtoryn_drive", "valtoryn_lifecycle", "valtoryn_safety"):
-    p = str(REPO / "src" / pkg)
-    if p not in sys.path:
-        sys.path.insert(0, p)
-
 from valtoryn_facility.coordinator import FleetCoordinator
 from valtoryn_facility.dispatch import Capability, OrderRequest, RobotState
 from valtoryn_facility.facility_model import load_facility
@@ -35,6 +25,8 @@ from valtoryn_facility.health_engine import FleetHealthEngine, HealthPolicyConfi
 from valtoryn_facility.health_scoring import HealthStatus
 from valtoryn_facility.health_telemetry import RobotHealthSample
 from valtoryn_tooling.run_fleet_sim import MOVE_CAPABILITIES
+
+REPO = Path(__file__).resolve().parents[1]
 
 
 def _build_four_robots(facility) -> dict[str, RobotState]:
@@ -226,16 +218,24 @@ def main() -> int:
     parser.add_argument("--output", type=Path, default=REPO / "generated" / "health_benchmark.json")
     args = parser.parse_args()
 
+    detection = evaluate_detection(args.samples)
+    aware = compare_allocation(args.orders, health_aware=True)
     report = {
         "disclaimer": "Synthetic deterministic benchmark; simulated signals only, not hardware validation.",
-        "detection": evaluate_detection(args.samples),
+        "detection": detection,
         "allocation_baseline": compare_allocation(args.orders, health_aware=False),
-        "allocation_health_aware": compare_allocation(args.orders, health_aware=True),
+        "allocation_health_aware": aware,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
-    return 0
+    ok = (
+        detection["fn"] == 0
+        and detection["fp"] == 0
+        and aware["assigned_to_unhealthy_or_degraded"] == 0
+        and aware["orders_completed"] == args.orders
+    )
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

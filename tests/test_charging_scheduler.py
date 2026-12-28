@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 
 from valtoryn_facility.api import API_PREFIX, Credential, OrderService, make_server
+from valtoryn_facility.api_common import PersistenceFailed
 from valtoryn_facility.battery_energy import (
     BatteryChargeState,
     BatteryConfig,
@@ -26,7 +27,8 @@ from valtoryn_facility.coordinator import FleetCoordinator, OrderState
 from valtoryn_facility.dispatch import Capability, OrderRequest, RobotState
 from valtoryn_facility.facility_model import load_facility
 from valtoryn_facility.sim import FleetSimulator
-from valtoryn_facility.state_io import load_state, save_state
+from valtoryn_facility.health_telemetry import RobotHealthSample
+from valtoryn_facility.state_io import coordinator_from_dict, coordinator_to_dict, load_state, save_state
 from valtoryn_tooling.run_fleet_sim import MOVE_CAPABILITIES
 
 REPO = Path(__file__).resolve().parent.parent
@@ -253,6 +255,133 @@ class ChargingIntegrationAndSimTests(unittest.TestCase):
         self.assertIn("amr_01", loaded.battery_monitor.records)
 
 
+class ChargingCoordinatorSafetyTests(unittest.TestCase):
+    """A robot on its way to a charger keeps its lanes; stations are never booked twice."""
+
+    def setUp(self) -> None:
+        self.facility = load_facility(REPO / "facilities" / "warehouse_ai2.yaml")
+
+    def _coord(self, count: int = 1, battery: float = 0.20, **options) -> FleetCoordinator:
+        return FleetCoordinator(self.facility, _make_fleet(self.facility, count, battery=battery), **options)
+
+    def _drive(self, coord: FleetCoordinator, robot_id: str, t: float) -> None:
+        for node in coord.routes[robot_id][1:]:
+            coord.advance_to(robot_id, node, t)
+
+    def _en_route(self, **options) -> tuple[FleetCoordinator, str]:
+        coord = self._coord(**options)
+        self.assertTrue(coord.maybe_send_to_charge("amr_01", 0.0))
+        self.assertFalse(coord.charge_tasks["amr_01"].docked)
+        station = coord.charging_scheduler.station_for_robot("amr_01")
+        assert station is not None
+        return coord, station.station_id
+
+    def test_a_long_drive_does_not_expire_the_reservation(self) -> None:
+        coord, sid = self._en_route()
+        route, nodes, edges = coord.routes["amr_01"], dict(coord.node_owner), dict(coord.edge_owner)
+        result = coord.evaluate_charging_and_energy(500.0)
+        self.assertEqual(result["expired_reservations"], [])
+        self.assertEqual((coord.routes["amr_01"], coord.node_owner, coord.edge_owner), (route, nodes, edges))
+        self.assertEqual(coord.charging_scheduler.stations[sid].reserved_by, "amr_01")
+
+    def test_a_station_fault_leaves_the_lanes_of_an_approaching_robot_reserved(self) -> None:
+        coord, sid = self._en_route()
+        nodes, edges = dict(coord.node_owner), dict(coord.edge_owner)
+        coord.fail_charging_station(sid, 1.0)
+        self.assertEqual((coord.node_owner, coord.edge_owner), (nodes, edges))
+        self._drive(coord, "amr_01", 2.0)
+        # It cannot dock, so it is free to go to another station.
+        self.assertNotIn("amr_01", coord.charge_tasks)
+        self.assertTrue(coord.robots["amr_01"].available)
+        coord.evaluate_charging_and_energy(3.0)
+        other = coord.charging_scheduler.station_for_robot("amr_01")
+        assert other is not None
+        self.assertNotEqual(other.station_id, sid)
+
+    def test_recovering_a_working_station_keeps_its_reservation(self) -> None:
+        coord, sid = self._en_route()
+        coord.recover_charging_station(sid, 1.0)
+        self.assertEqual(coord.charging_scheduler.stations[sid].reserved_by, "amr_01")
+
+    def test_a_station_id_or_node_cannot_be_registered_twice(self) -> None:
+        coord, sid = self._en_route()
+        node = coord.charging_scheduler.stations[sid].node_id
+        for station_id in (sid, "another"):
+            with self.subTest(station_id), self.assertRaises(ValueError):
+                coord.register_charging_station(station_id, node)
+        self.assertEqual(coord.charging_scheduler.stations[sid].reserved_by, "amr_01")
+
+    def test_emergency_reassignment_keeps_the_lane_the_robot_stands_on(self) -> None:
+        coord = self._coord(2, 0.90, battery_config=BatteryConfig(enforce_energy_checks=True))
+        coord.submit(_order("ord-1", "pick_1", "drop_4"), t=0.0)
+        rid = coord.assign_pending(t=0.0)[0].robot_id
+        coord.advance_to(rid, coord.routes[rid][1], 1.0)
+        here, ahead = coord.routes[rid][1:3]
+        coord.robots[rid].battery = 0.05
+        self.assertEqual(coord.evaluate_charging_and_energy(2.0)["emergency_reassignments"], [rid])
+        self.assertEqual((coord.node_owner.get(here), coord.node_owner.get(ahead)), (rid, rid))
+
+    def test_the_battery_config_sets_the_range_and_thresholds_in_use(self) -> None:
+        coord = self._coord(battery=0.90, battery_config=BatteryConfig(battery_range_m=100.0, low_threshold=0.40))
+        self.assertEqual((coord.battery_range_m, coord.charge_threshold), (100.0, 0.40))
+        coord.consume_distance("amr_01", 10.0)
+        self.assertAlmostEqual(coord.robots["amr_01"].battery, 0.80)
+
+    def test_energy_checks_and_reservations_survive_a_restart(self) -> None:
+        coord, sid = self._en_route(battery_config=BatteryConfig(enforce_energy_checks=True))
+        data = json.loads(json.dumps(coordinator_to_dict(coord)))
+        self.assertTrue(coordinator_from_dict(self.facility, data).battery_config.enforce_energy_checks)
+        # A file written before the scheduler existed has only the charge task.
+        del data["charging_scheduler"], data["battery"]
+        old = coordinator_from_dict(self.facility, data)
+        self.assertEqual(old.charging_scheduler.stations[sid].reserved_by, "amr_01")
+
+    def test_energy_shortage_is_not_reported_as_a_health_restriction(self) -> None:
+        coord = self._coord(
+            battery=0.35, battery_config=BatteryConfig(battery_range_m=60.0, enforce_energy_checks=True)
+        )
+        coord.submit(_order("ord-1", "pick_1", "drop_4"), t=0.0)
+        self.assertEqual(coord.assign_pending(t=0.0), [])
+        detail = coord.order("ord-1").queue_detail
+        self.assertIn("INSUFFICIENT_ENERGY", detail)
+        self.assertNotIn("HEALTH_RESTRICTED", detail)
+
+    def test_state_of_health_is_not_derived_from_the_charge_level(self) -> None:
+        coord = self._coord(battery=0.90)
+        coord.record_health_telemetry(RobotHealthSample(robot_id="amr_01", timestamp=1.0, battery_pct=20.0))
+        coord.set_battery("amr_01", 0.90, 2.0)
+        self.assertIsNone(coord.battery_monitor.records["amr_01"].soh_pct)
+
+    def test_delivered_energy_is_what_the_battery_gained(self) -> None:
+        coord, sid = self._en_route(battery=0.10)
+        self._drive(coord, "amr_01", 1.0)
+        for i in range(100):
+            coord.tick(1.0, 2.0 + i)
+        station = coord.charging_scheduler.stations[sid]
+        self.assertEqual(station.sessions_completed, 1)
+        self.assertAlmostEqual(station.energy_delivered_soc, coord.robots["amr_01"].battery - 0.10)
+
+    def test_the_queue_forgets_recharged_and_removed_robots(self) -> None:
+        coord = self._coord(3, charging_config=ChargingSchedulerConfig(max_stations=1))
+        coord.evaluate_charging_and_energy(0.0)
+        queued = [q.robot_id for q in coord.charging_scheduler.all_queued()]
+        self.assertEqual(len(queued), 2)
+        coord.robots[queued[0]].battery = 0.95
+        del coord.robots[queued[1]]
+        coord.evaluate_charging_and_energy(1.0)
+        self.assertEqual(coord.charging_scheduler.all_queued(), [])
+
+    def test_removing_a_docked_robot_frees_its_station(self) -> None:
+        coord = self._coord(2, 0.90)
+        twin = OrderService(self.facility, coord).twin
+        coord.set_battery("amr_01", 0.20, 0.0)
+        station = coord.charging_scheduler.station_for_robot("amr_01")
+        assert station is not None
+        twin.remove_v2_robot("amr_01")
+        self.assertTrue(station.is_free)
+        self.assertNotIn("amr_01", coord.battery_monitor.records)
+
+
 class ChargingApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self.facility = load_facility(REPO / "facilities" / "warehouse_ai2.yaml")
@@ -309,6 +438,11 @@ class ChargingApiTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(res["charging"]["summary"]["faulted_stations"], 0)
 
+        for bad in (True, "0.5", -1):
+            body = {"action": "register", "station_id": "new", "node_id": "pick_1", "charge_rate": bad}
+            st, _ = self._req("POST", "/charging/stations", body, token=OP_CRED.token)
+            self.assertEqual(st, 400, bad)
+
         st, res = self._req("POST", "/charging/schedule", {}, token=OP_CRED.token)
         self.assertEqual(st, 200)
         self.assertIn("dispatched", res["result"])
@@ -316,6 +450,21 @@ class ChargingApiTests(unittest.TestCase):
         st, dash = self._req("GET", "/dashboard/state", token=OP_CRED.token)
         self.assertEqual(st, 200)
         self.assertIn("charging", dash)
+
+    def test_a_failed_save_rolls_the_station_back(self) -> None:
+        def broken() -> None:
+            raise PersistenceFailed("disk full")
+
+        self.service._state_path = Path("unused.json")
+        self.service._persist = broken  # type: ignore[method-assign]
+        st, err = self._req(
+            "POST", "/charging/stations", {"action": "fail", "station_id": "charger_1"}, token=OP_CRED.token
+        )
+        self.assertEqual((st, err["error"]["code"]), (503, "PERSISTENCE_FAILED"))
+        self.assertEqual(
+            self.service.coordinator.charging_scheduler.stations["charger_1"].status,
+            ChargingStationStatus.AVAILABLE,
+        )
 
 
 if __name__ == "__main__":

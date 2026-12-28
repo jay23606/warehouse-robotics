@@ -212,7 +212,12 @@ class ChargingScheduler:
     ) -> ChargingStation:
         if node_id not in self.facility.nodes:
             raise KeyError(f"unknown facility node {node_id!r}")
-        if self.config.max_stations is not None and station_id not in self.stations and len(self.stations) >= self.config.max_stations:
+        if station_id in self.stations:
+            raise ValueError(f"charging station {station_id!r} is already registered")
+        taken = self.station_for_node(node_id)
+        if taken is not None:
+            raise ValueError(f"node {node_id!r} already belongs to charging station {taken.station_id!r}")
+        if self.config.max_stations is not None and len(self.stations) >= self.config.max_stations:
             raise ValueError(f"charging station limit ({self.config.max_stations}) reached")
         rate = self.config.default_charge_rate if charge_rate is None else float(charge_rate)
         if not math.isfinite(rate) or rate <= 0.0:
@@ -251,8 +256,8 @@ class ChargingScheduler:
         battery_soc: float,
         *,
         priority: int = 0,
-        blocked_nodes: Mapping[str, str] | set[str] = (),
-        blocked_edges: Mapping[str, str] | set[str] = (),
+        blocked_nodes: Mapping[str, str] | set[str] | None = None,
+        blocked_edges: Mapping[str, str] | set[str] | None = None,
         allow_busy: bool = False,
     ) -> StationSelection | None:
         """Select the best healthy reachable charging station by weighted score."""
@@ -270,8 +275,8 @@ class ChargingScheduler:
             route = self.facility.shortest_path(
                 at_node,
                 st.node_id,
-                blocked_nodes=blocked_nodes,
-                blocked_edges=blocked_edges,
+                blocked_nodes=blocked_nodes or (),
+                blocked_edges=blocked_edges or (),
             )
             if route is None:
                 continue
@@ -329,7 +334,7 @@ class ChargingScheduler:
         return st
 
     def release_robot(
-        self, robot_id: str, t: float, *, completed: bool = False, energy_delivered: float = 0.0
+        self, robot_id: str, t: float, *, completed: bool = False
     ) -> ChargingStation | None:
         st = self.station_for_robot(robot_id)
         if st is None:
@@ -340,12 +345,16 @@ class ChargingScheduler:
         st.occupied_by = None
         if completed:
             st.sessions_completed += 1
-        if energy_delivered > 0.0:
-            st.energy_delivered_soc += float(energy_delivered)
         if st.is_healthy:
             st.status = ChargingStationStatus.AVAILABLE
         self._record_event(t, "STATION_RELEASED", f"{robot_id} released {st.station_id}", station_id=st.station_id, robot_id=robot_id)
         return st
+
+    def renew_reservation(self, robot_id: str, t: float) -> None:
+        """Restart the time limit of the station ``robot_id`` is still driving to."""
+        st = self.station_for_robot(robot_id)
+        if st is not None and st.reserved_by == robot_id:
+            st.reservation_expires_at = float(t) + self.config.reservation_ttl_s
 
     def expire_reservations(self, t: float) -> list[tuple[str, str]]:
         """Release expired ``RESERVED`` slots whose robots have not docked yet."""
@@ -443,6 +452,8 @@ class ChargingScheduler:
 
     def recover_station(self, station_id: str, t: float) -> ChargingStation:
         st = self.stations[station_id]
+        if st.is_healthy:
+            return st  # nothing to recover; keep its reservation and occupant
         st.status = ChargingStationStatus.AVAILABLE
         st.failure_reason = ""
         st.reserved_by = None

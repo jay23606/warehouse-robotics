@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections import Counter, deque
+from collections import deque
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -517,9 +517,10 @@ class TrafficManager:
     def snapshot(self, coord: Any, now: float) -> dict[str, Any]:
         graph = self._last_graph or self.detect(coord, now)
         edge_cost, node_cost = self.congestion_maps(coord)
-        zone_scores: Counter[str] = Counter()
+        zone_scores: dict[str, float] = {}
         for nid, val in node_cost.items():
-            zone_scores[aisle_label_for_node(nid)] += val
+            label = aisle_label_for_node(nid)
+            zone_scores[label] = zone_scores.get(label, 0.0) + val
         starved = [
             {"robot_id": rid, "wait_duration_s": round(max(0.0, now - t0), 2)}
             for rid, t0 in sorted(self._wait_started.items())
@@ -551,7 +552,7 @@ class TrafficManager:
             "intersection_queues": dict(self._intersection_queues),
             "congested_zones": [
                 {"zone": z, "score": round(s, 2)}
-                for z, s in zone_scores.most_common(10)
+                for z, s in sorted(zone_scores.items(), key=lambda item: (-item[1], item[0]))[:10]
                 if s > 0
             ],
             "congested_edges": {k: round(v, 2) for k, v in sorted(edge_cost.items(), key=lambda x: -x[1])[:20]},

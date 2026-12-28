@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .api_common import ApiError
+from .api_common import ApiError, _mutating
 
 
 def get_charging_state(service: Any) -> dict[str, Any]:
@@ -15,6 +15,7 @@ def get_charging_state(service: Any) -> dict[str, Any]:
         return service.coordinator.charging_snapshot(service.now())
 
 
+@_mutating
 def run_charging_schedule(service: Any, body: dict[str, Any]) -> dict[str, Any]:
     with service._lock:
         t = service._time(body)
@@ -23,6 +24,7 @@ def run_charging_schedule(service: Any, body: dict[str, Any]) -> dict[str, Any]:
         return {"result": res, "charging": service.coordinator.charging_snapshot(t)}
 
 
+@_mutating
 def charging_station_action(service: Any, body: dict[str, Any]) -> dict[str, Any]:
     with service._lock:
         action = service._string(body, "action", required=True).lower()
@@ -32,6 +34,8 @@ def charging_station_action(service: Any, body: dict[str, Any]) -> dict[str, Any
             if action == "register":
                 node_id = service._string(body, "node_id", required=True)
                 raw_rate = body.get("charge_rate")
+                if raw_rate is not None and (isinstance(raw_rate, bool) or not isinstance(raw_rate, (int, float))):
+                    raise ApiError(400, "INVALID_REQUEST", "'charge_rate' must be a number")
                 rate = None if raw_rate is None else float(raw_rate)
                 available = body.get("available", True)
                 if not isinstance(available, bool):

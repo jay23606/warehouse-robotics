@@ -473,7 +473,18 @@ def coordinator_from_dict(
     coordinator.traffic_manager.load_dict(data.get("traffic"))
     coordinator.health_engine.load_dict(data.get("health"))
     coordinator.battery_monitor.load_dict(data.get("battery"))
+    if data.get("battery"):
+        coordinator.battery_config = coordinator.battery_monitor.config
     coordinator.charging_scheduler.load_dict(data.get("charging_scheduler"))
+    # A file written before stations were tracked has only the charge tasks.
+    for robot_id, task in coordinator.charge_tasks.items():
+        station = coordinator.charging_scheduler.station_for_node(task.charge_node)
+        if station is None or not station.is_free:
+            continue
+        if task.docked:
+            coordinator.charging_scheduler.mark_occupied(station.station_id, robot_id, coordinator.last_t)
+        else:
+            coordinator.charging_scheduler.reserve_station(station.station_id, robot_id, coordinator.last_t)
     return coordinator
 
 

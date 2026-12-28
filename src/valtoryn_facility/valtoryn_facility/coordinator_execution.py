@@ -70,16 +70,7 @@ class ExecutionMixin(_Host):
             and node_id == task.charge_node
             and index == len(route) - 1
         ):
-            task.docked = True
-            task.docked_at = t
-            st = self.charging_scheduler.station_for_node(node_id)
-            if st is not None:
-                self.charging_scheduler.mark_occupied(st.station_id, robot_id, t)
-                rate = st.charge_rate
-            else:
-                rate = self.charge_rate
-            self._sync_battery_record(robot_id, t, charging=True, charge_rate=rate)
-            self._log(t, f"{robot_id} docked at charger node {node_id}")
+            self._dock(robot_id, node_id, t)
 
         yield_target = self.yield_tasks.get(robot_id)
         if yield_target is not None and node_id == yield_target and index == len(route) - 1:
@@ -99,7 +90,10 @@ class ExecutionMixin(_Host):
             robot = self.robots[robot_id]
             st = self.charging_scheduler.station_for_node(task.charge_node)
             rate = self.charge_rate if st is None else st.charge_rate
+            before = robot.battery
             robot.battery = min(1.0, robot.battery + rate * dt)
+            if st is not None:
+                st.energy_delivered_soc += robot.battery - before
             self._sync_battery_record(robot_id, t, charging=True, charge_rate=rate)
             if robot.battery >= self.charge_resume:
                 self._finish_charge(robot_id, t)

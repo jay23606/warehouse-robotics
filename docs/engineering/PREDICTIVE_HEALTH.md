@@ -22,6 +22,8 @@ The predictive fleet health stack reuses existing repository interfaces instead 
 
 Each present telemetry signal maps onto `[0, 100]` using configurable warn/critical linear ramps (`HealthThresholds`). The final score is the weighted average across **present signals only** (`HealthWeights`); missing signals lower `confidence = present_weight / total_weight` instead of forcing a false critical score. Critical overrides (for example battery `<= 15%`, motor temperature `>= 75 C`, `nav_failure_count >= 5`, `localization_quality <= 0.35`, `sensor_status == ERROR`, or `comm_latency_ms >= 1200 ms`) cap the score below `degraded_min` and classify the robot `CRITICAL`.
 
+A sample may carry only some signals, but at least one. Once a robot is `DEGRADED` or `CRITICAL`, the signals that lowered its score keep their last reported value until they are reported again, so a sample that leaves out the failing signal does not lift the restriction. `metadata` is limited to 2,048 characters of JSON per sample.
+
 | Status | Default score range | Dispatch effect (`HealthPolicyConfig`) |
 |---|---|---|
 | `HEALTHY` | `>= 80` | Eligible; zero health penalty |
@@ -63,8 +65,11 @@ Measured with `py tools/benchmark_health.py --samples 120 --orders 12` on Window
 | Baseline allocation (4 robots, 12 orders) | `6/12` completed (`50.0%`), `7` assigned to unhealthy/degraded, `100.0%` availability | `[FACT]` |
 | Health-aware allocation (4 robots, 12 orders) | `12/12` completed (`100.0%`), `0` assigned to unhealthy/degraded, `75.0%` availability (`CRITICAL` excluded) | `[FACT]` |
 
+The baseline run marks every order given to the critical robot as failed. That outcome is an assumption written into the benchmark, not something the simulation produces, so the difference in completed orders shows that restricted robots receive no work, not how much a real fleet would gain.
+
 ## 6. Known limitations
 
+- `POST /api/v1/health/maintenance` only keeps new work away from the robot; it does not stop it. `POST /api/v1/v2/maintenance/{robot_id}/start`, used by the 3D fleet view, pauses the robot and keeps its own record. The two states are not linked yet.
 - No live ROS 2 `/diagnostics` subscriber or Gazebo thermal/battery sensor stream was executed on this Windows host (ROS 2 Jazzy and Gazebo Harmonic are not installed).
 - Statistical anomaly detection is deterministic and threshold/slope-based; ML detectors are supported only through the `AnomalyDetector` protocol extension point and are not trained or bundled.
 - The synthetic benchmark separates fault and nominal samples cleanly and therefore reports `0.0` FPR/FNR; noisy real-world sensor streams require field calibration and empirical evaluation before operational use.

@@ -9,6 +9,7 @@ never confuse them with validated hardware diagnostics.
 """
 from __future__ import annotations
 
+import json
 import math
 from collections import deque
 from dataclasses import dataclass, field
@@ -16,6 +17,9 @@ from typing import Any, Iterable, Mapping
 
 DATA_ORIGINS = frozenset({"simulated", "diagnostics", "hardware", "unknown"})
 SENSOR_STATES = frozenset({"OK", "WARN", "DEGRADED", "ERROR", "STALE", "UNKNOWN"})
+
+# Every stored sample keeps its metadata and is written to the state file, so it stays small.
+MAX_METADATA_CHARS = 2048
 
 TELEMETRY_SIGNALS: tuple[str, ...] = (
     "battery_voltage_v",
@@ -85,6 +89,20 @@ def _normalize_sensor_status(raw: Any) -> str | None:
     return "UNKNOWN"
 
 
+def _metadata(raw: Any) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, Mapping):
+        raise ValueError("'metadata' must be an object")
+    try:
+        size = len(json.dumps(dict(raw), allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"'metadata' must be JSON data: {exc}") from None
+    if size > MAX_METADATA_CHARS:
+        raise ValueError(f"'metadata' must be at most {MAX_METADATA_CHARS} characters of JSON, got {size}")
+    return dict(raw)
+
+
 @dataclass(frozen=True)
 class RobotHealthSample:
     """One normalized, timestamped health snapshot for a single robot."""
@@ -111,7 +129,8 @@ class RobotHealthSample:
         if not self.robot_id or not isinstance(self.robot_id, str):
             raise ValueError("robot_id must be a non-empty string")
         ts = _opt_float(self.timestamp, "timestamp")
-        assert ts is not None
+        if ts is None:
+            raise ValueError("timestamp is required")
         object.__setattr__(self, "timestamp", ts)
         object.__setattr__(self, "battery_voltage_v", _opt_float(self.battery_voltage_v, "battery_voltage_v", lo=0.0, hi=200.0))
         object.__setattr__(self, "battery_pct", _opt_float(self.battery_pct, "battery_pct", lo=0.0, hi=100.0))
@@ -128,6 +147,7 @@ class RobotHealthSample:
         norm_origin, sim_flag = _normalize_origin(self.data_origin, self.is_simulated)
         object.__setattr__(self, "data_origin", norm_origin)
         object.__setattr__(self, "is_simulated", sim_flag)
+        object.__setattr__(self, "metadata", _metadata(self.metadata))
 
     def present_signals(self) -> tuple[str, ...]:
         return tuple(name for name in TELEMETRY_SIGNALS if getattr(self, name) is not None)
@@ -184,7 +204,7 @@ class RobotHealthSample:
             uptime_s=data.get("uptime_s"),
             data_origin=origin,
             is_simulated=True if is_sim is None else is_sim,
-            metadata=dict(data.get("metadata") or {}),
+            metadata=data.get("metadata"),  # type: ignore[arg-type]  # validated in __post_init__
         )
 
 
@@ -286,7 +306,7 @@ def ingest_ros_diagnostic_reports(
         uptime_s=_try_float(merged, "uptime_s", "uptime_sec", "uptime"),
         data_origin=data_origin,
         is_simulated=is_simulated,
-        metadata={"diagnostic_sources": sources},
+        metadata={"diagnostic_sources": [name[:64] for name in sources[:20]]},
     )
 
 
@@ -337,6 +357,9 @@ class HealthTelemetryStore:
             buf = deque(maxlen=self.max_samples_per_robot)
             self._samples[sample.robot_id] = buf
         buf.append(sample)
+
+    def forget(self, robot_id: str) -> None:
+        self._samples.pop(robot_id, None)
 
     def latest(self, robot_id: str) -> RobotHealthSample | None:
         buf = self._samples.get(robot_id)

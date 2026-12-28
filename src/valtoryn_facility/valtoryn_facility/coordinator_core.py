@@ -21,7 +21,7 @@ from .coordinator_models import (
     ProgressReport,
     Order,
 )
-from .battery_energy import BatteryConfig, BatteryMonitor
+from .battery_energy import BatteryConfig, BatteryMonitor, EnergyEstimate
 from .charging_scheduler import ChargingScheduler, ChargingSchedulerConfig
 from .health_engine import FleetHealthEngine, HealthPolicyConfig
 from .health_scoring import HealthStatus
@@ -106,6 +106,12 @@ class FleetCoordinatorBase:
                 full_threshold=safe_full,
                 battery_range_m=max(1.0, float(battery_range_m)),
             )
+        else:
+            # An explicit battery configuration is the single source of these values, so that
+            # estimates and the simulated drain cannot use different ones.
+            self.battery_range_m = battery_config.battery_range_m
+            self.charge_threshold = battery_config.low_threshold
+            self.charge_resume = battery_config.charge_resume
         self.battery_config = battery_config
         self.battery_monitor = BatteryMonitor(config=self.battery_config)
         self.charging_scheduler = ChargingScheduler(
@@ -373,7 +379,14 @@ class FleetCoordinatorBase:
         def reassignment_snapshot(self, now: float | None = None) -> dict[str, Any]: ...
         def _try_start(self, order: Order, assignment: Any, t: float, started: list[Order], occupied: dict[str, str] | None = None) -> None: ...
         def clear_hold(self, robot_id: str, node_id: str, t: float = 0.0, force: bool = False) -> None: ...
-        def _emit_reassignment_event(self, event_type: str, t: float, robot_id: str, **kwargs: Any) -> Any: ...
+        def _emit_reassignment_event(
+            self, event_type: str, t: float, robot_id: str, *,
+            task_id: str = "", reason_code: str = "", detail: str = "",
+            previous_robot_id: str = "", replacement_robot_id: str = "",
+            state_from: str = "", state_to: str = "",
+            released_nodes: tuple[str, ...] = (), released_edges: tuple[str, ...] = (),
+            metadata: dict[str, Any] | None = None,
+        ) -> ReassignmentEvent: ...
         def _cleanup_robot_reservations(self, robot_id: str, t: float, reason_code: str, mode: str, order_id: str) -> tuple[tuple[str, ...], tuple[str, ...], bool]: ...
         def traffic_snapshot(self, now: float | None = None) -> dict[str, Any]: ...
         def health_snapshot(self, now: float | None = None) -> dict[str, Any]: ...
@@ -381,6 +394,50 @@ class FleetCoordinatorBase:
         def _health_score_penalties(self) -> dict[str, float]: ...
         def _health_dispatch_penalties(self) -> dict[str, float]: ...
         def robot_health_status(self, robot_id: str) -> HealthStatus: ...
+        def mark_robot_degraded(
+            self, robot_id: str, reason_code: str, t: float = 0.0, *, detail: str = ""
+        ) -> dict[str, Any]: ...
+        def mark_robot_unavailable(
+            self,
+            robot_id: str,
+            reason_code: str,
+            t: float = 0.0,
+            *,
+            detail: str = "",
+            fault_injected_at: float | None = None,
+            release_reservations: bool | str = "stale_only",
+            reassign_now: bool = True,
+        ) -> dict[str, Any]: ...
+        def recover_robot(
+            self,
+            robot_id: str,
+            t: float = 0.0,
+            *,
+            health_ok: bool = True,
+            comms_ok: bool = True,
+            position_confirmed: bool = False,
+            node_id: str | None = None,
+            force_position: bool = False,
+            reason_code: str = "HEALTH_RESTORED",
+        ) -> dict[str, Any]: ...
         def charging_snapshot(self, now: float | None = None) -> dict[str, Any]: ...
         def evaluate_charging_and_energy(self, t: float = 0.0) -> dict[str, Any]: ...
-        def _sync_battery_record(self, robot_id: str, t: float, *, charging: bool = False, discharging: bool = False, charge_rate: float = 0.0) -> Any: ...
+        def _dock(self, robot_id: str, node_id: str, t: float) -> None: ...
+        def estimate_task_energy(
+            self,
+            robot_id: str,
+            *,
+            route_to_pickup: Any = None,
+            route_to_dropoff: Any = None,
+            remaining_route: Any = None,
+            carrying: bool = False,
+        ) -> EnergyEstimate: ...
+        def _sync_battery_record(
+            self,
+            robot_id: str,
+            t: float,
+            *,
+            charging: bool = False,
+            discharging: bool = False,
+            charge_rate: float = 0.0,
+        ) -> Any: ...

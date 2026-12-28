@@ -15,8 +15,18 @@ This file starts on 22 December 2026. Earlier changes, and internal work such as
 
 No physical hardware has been validated by these changes; the E3 and E4 evidence gates remain blocked until measured data exists.
 
+### Added: fleet coordination (panditbhavik15)
+
+- **Task reassignment:** when a robot stops answering, gets stuck or fails to navigate, its unfinished order can go to another robot. See [task reassignment](docs/engineering/TASK_REASSIGNMENT.md). ([#460](https://github.com/valtoryn/warehouse-robotics/pull/460))
+- **Deadlock recovery:** robots that wait for each other in a circle are detected and separated, and robots that wait for a long time get a higher priority. See [traffic coordination](docs/engineering/TRAFFIC_COORDINATION.md). ([#461](https://github.com/valtoryn/warehouse-robotics/pull/461))
+- **Robot health:** telemetry sent to `POST /api/v1/robots/{robot_id}/health` gives each robot a score. A robot in critical condition gets no new tasks until the failing signal is normal again. A Fleet Health tab and `GET /api/v1/health/fleet` show the result. The limits are defaults and are not calibrated on a robot. See [predictive fleet health](docs/engineering/PREDICTIVE_HEALTH.md). ([#462](https://github.com/valtoryn/warehouse-robotics/pull/462))
+- **Charging stations:** robots reserve a station, wait in a queue when all are busy, and go to another one when a station fails. An optional check gives a robot a task only when it has enough energy to finish it and reach a charger. See [charging scheduling](docs/engineering/CHARGING_SCHEDULING.md). ([#463](https://github.com/valtoryn/warehouse-robotics/pull/463))
+
+All of this was tested in software and in the fleet simulator only.
+
 ### Changed: check these if you use the API, the gateway or the tools
 
+- **Simulated battery:** a robot that carries a load uses 1.35 times more energy per metre, so simulated robots charge more often. (panditbhavik15, [#463](https://github.com/valtoryn/warehouse-robotics/pull/463))
 - **VDA 5050 orders:** an order that is not fully released is refused. Before, the robot was driven past the released part. An order update is refused, and so is an `orderId` that another robot already uses. A repeated message is ignored. ([#280](https://github.com/valtoryn/warehouse-robotics/pull/280))
 - **VDA 5050 orders with one node:** accepted when the robot is on that node, and completed at dispatch without driving. Refused when the robot is elsewhere or the node has actions. Before, every such order was refused. (osamaPY, [#358](https://github.com/valtoryn/warehouse-robotics/pull/358))
 - **Whole numbers in the API:** `priority`, `quantity` and other integer fields refuse text, `true`/`false`, `null` and fractions with 400. `1.0` is still accepted. (osamaPY, [#285](https://github.com/valtoryn/warehouse-robotics/pull/285))

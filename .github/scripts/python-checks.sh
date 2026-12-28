@@ -98,6 +98,14 @@ check "Fleet coordination simulation" python tools/run_fleet_sim.py
 check "Order API smoke test" python tools/serve_fleet_api.py --self-check --port 0 --quiet
 check "Coordinator throughput benchmark (smoke)" \
   python tools/benchmark_fleet.py --quick --report "$out/benchmark_report.json"
+check "Task reassignment benchmark (smoke, E1 sim)" \
+  python tools/benchmark_reassignment.py --quick --report "$out/reassignment_benchmark.json"
+check "Traffic recovery benchmark (smoke, E1 sim)" \
+  python tools/benchmark_traffic.py --quick --report "$out/traffic_benchmark.json"
+check "Predictive fleet health benchmark (smoke, E1 sim)" \
+  python tools/benchmark_health.py --samples 60 --orders 8 --output "$out/health_benchmark.json"
+check "Battery and charging scenario (E1 sim)" \
+  python tools/benchmark_charging.py --output "$out/charging_benchmark.json"
 check "URDF generation smoke test" \
   python tools/gen_urdf.py config/robots/ref-amr-diff-v1.yaml --backend mock --out "$out/ref-amr.urdf"
 check "Launch/params generation smoke test" \

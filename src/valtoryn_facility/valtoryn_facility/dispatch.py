@@ -28,6 +28,7 @@ ROBOT_UNAVAILABLE = "UNAVAILABLE"
 ROBOT_OFFLINE = "OFFLINE"
 ROBOT_PAUSED = "PAUSED"
 ROBOT_HEALTH_RESTRICTED = "HEALTH_RESTRICTED"
+ROBOT_INSUFFICIENT_ENERGY = "INSUFFICIENT_ENERGY"
 ROBOT_MISSING_CAPABILITY = "MISSING_CAPABILITY"
 ROBOT_UNVERIFIED_CAPABILITY = "UNVERIFIED_CAPABILITY"
 
@@ -116,6 +117,7 @@ def select_robot(
     occupied_nodes: dict[str, str] | None = None,
     paused: Iterable[str] = (),
     health_restricted: Iterable[str] = (),
+    energy_restricted: Iterable[str] = (),
     score_penalties: dict[str, float] | None = None,
 ) -> Assignment | Rejection:
     """Pick the closest eligible robot, or explain why dispatch must deny.
@@ -152,6 +154,7 @@ def select_robot(
     offline_robots = set(offline)
     paused_robots = set(paused)
     health_blocked = set(health_restricted)
+    energy_blocked = set(energy_restricted)
     reasons: list[str] = []
     retryable = False
     best: tuple[float, str, Assignment] | None = None
@@ -196,6 +199,10 @@ def select_robot(
             continue
         if robot_id in health_blocked:
             reasons.append(f"{robot_id}: {ROBOT_HEALTH_RESTRICTED}")
+            retryable = True
+            continue
+        if robot_id in energy_blocked:
+            reasons.append(f"{robot_id}: {ROBOT_INSUFFICIENT_ENERGY}")
             retryable = True
             continue
         if not robot.available:

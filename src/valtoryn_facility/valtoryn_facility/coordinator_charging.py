@@ -40,14 +40,6 @@ class ChargingMixin(_Host):
     def _has_chargers(self) -> bool:
         return self.charging_scheduler.has_healthy_stations()
 
-    def _robot_soh_pct(self, robot_id: str) -> float | None:
-        sample = self.health_engine.store.latest(robot_id)
-        if sample is not None and sample.battery_pct is not None:
-            assessment = self.health_engine.assessments.get(robot_id)
-            if assessment is not None and "battery_pct" in assessment.factor_scores:
-                return assessment.factor_scores["battery_pct"]
-        return None
-
     def _sync_battery_record(
         self,
         robot_id: str,
@@ -68,7 +60,6 @@ class ChargingMixin(_Host):
             discharging=discharging,
             charge_rate=charge_rate,
             target_soc=self.charge_resume,
-            soh_pct=self._robot_soh_pct(robot_id),
         )
 
     def estimate_task_energy(
@@ -203,15 +194,29 @@ class ChargingMixin(_Host):
         self.route_edges.pop(robot_id, None)
         self.route_index.pop(robot_id, None)
         task = self.charge_tasks.pop(robot_id, None)
-        delivered = 0.0
         if task is not None:
             self._robot_charging_s[robot_id] = self._robot_charging_s.get(robot_id, 0.0) + max(
                 0.0, t - task.started_at
             )
-            delivered = max(0.0, robot.battery - self.charge_threshold)
-        self.charging_scheduler.release_robot(robot_id, t, completed=True, energy_delivered=delivered)
+        self.charging_scheduler.release_robot(robot_id, t, completed=True)
         self._sync_battery_record(robot_id, t, charging=False, discharging=False)
         self._log(t, f"{robot_id} charged to {robot.battery:.0%}; back in service")
+
+    def _dock(self, robot_id: str, node_id: str, t: float) -> None:
+        """Start charging on arrival, or free the robot if its station cannot be used."""
+        task = self.charge_tasks[robot_id]
+        st = self.charging_scheduler.station_for_node(node_id)
+        if st is not None and (not st.is_healthy or st.occupied_by not in (None, robot_id)):
+            self.abort_charge(robot_id, t, f"station {st.station_id} is not usable")
+            return
+        task.docked = True
+        task.docked_at = t
+        if st is not None:
+            self.charging_scheduler.mark_occupied(st.station_id, robot_id, t)
+        self._sync_battery_record(
+            robot_id, t, charging=True, charge_rate=self.charge_rate if st is None else st.charge_rate
+        )
+        self._log(t, f"{robot_id} docked at charger node {node_id}")
 
     def set_battery(self, robot_id: str, level: float, t: float = 0.0) -> None:
         """Record a reported SoC (0..1), monitor quality, and react to thresholds."""
@@ -219,10 +224,13 @@ class ChargingMixin(_Host):
         if not (0.0 <= numeric_level <= 1.0):
             raise ValueError(f"battery level must be within 0..1, got {level!r}")
         robot = self.robots[robot_id]
+        gained = numeric_level - robot.battery
         robot.battery = numeric_level
         self.last_heartbeat[robot_id] = float(t)
         task = self.charge_tasks.get(robot_id)
         st = self.charging_scheduler.station_for_robot(robot_id)
+        if st is not None and st.occupied_by == robot_id and gained > 0.0:
+            st.energy_delivered_soc += gained
         rate = self.charge_rate if st is None else st.charge_rate
         if task is not None:
             self._sync_battery_record(
@@ -301,6 +309,9 @@ class ChargingMixin(_Host):
         rerouted: list[str] = []
         for rid in affected:
             task = self.charge_tasks.get(rid)
+            if task is not None and not task.docked:
+                # Still driving: it keeps the lanes it is in and is sent elsewhere on arrival.
+                continue
             if task is not None:
                 st = self.charging_scheduler.station_for_node(task.charge_node)
                 if st is not None and st.station_id == station_id:
@@ -325,20 +336,12 @@ class ChargingMixin(_Host):
     def evaluate_charging_and_energy(self, t: float = 0.0) -> dict[str, Any]:
         """Expire stale reservations, check active energy, and promote queued robots."""
         now = self._touch_time(t)
+        # A robot that is still driving to its station keeps the station and its lanes, however
+        # long the drive takes. Only a reservation without a charge task can run out.
+        for rid, task in self.charge_tasks.items():
+            if not task.docked:
+                self.charging_scheduler.renew_reservation(rid, now)
         expired = self.charging_scheduler.expire_reservations(now)
-        for _sid, rid in expired:
-            task = self.charge_tasks.get(rid)
-            if task is not None and not task.docked:
-                self._release(rid, t=now)
-                for container in (self.routes, self.route_edges, self.route_index):
-                    container.pop(rid, None)
-                self.charge_tasks.pop(rid, None)
-                if rid in self.robots:
-                    self.robots[rid].available = rid not in self.holds and rid not in self.paused
-                    self.charging_scheduler.enqueue_robot(
-                        rid, now, self.robots[rid].battery,
-                        critical=self.robots[rid].battery <= self.battery_config.critical_threshold,
-                    )
 
         emergency: list[str] = []
         for rid in sorted(self.robots):
@@ -363,12 +366,18 @@ class ChargingMixin(_Host):
                                 "LOW_BATTERY_EMERGENCY",
                                 now,
                                 detail=f"battery {self.robots[rid].battery:.0%} < emergency threshold",
-                                release_reservations="all",
                                 reassign_now=True,
                             )
                             emergency.append(rid)
 
         dispatched: list[str] = []
+        for entry in self.charging_scheduler.all_queued():
+            waiting = self.robots.get(entry.robot_id)
+            if waiting is None or (
+                waiting.battery >= self.charge_threshold
+                and entry.robot_id not in self._energy_blocked_robots
+            ):
+                self.charging_scheduler.dequeue_robot(entry.robot_id)
         queued = self.charging_scheduler.all_queued()
         seen: set[str] = set()
         for entry in queued:

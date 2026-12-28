@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import time
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
 from .health_anomaly import (
@@ -63,6 +63,9 @@ _RECOMMENDATION_TEMPLATES: dict[str, tuple[str, str]] = {
         "Inspect onboard CPU/memory usage, log verbosity, and background processes.",
     ),
 }
+
+# Finished jobs are dropped first once the job list reaches this size.
+_MAX_SCHEDULED_JOBS = 200
 
 _SEVERITY_RANK = {"HEALTHY": 0, "WARNING": 1, "DEGRADED": 2, "CRITICAL": 3}
 
@@ -166,6 +169,8 @@ class FleetHealthEngine:
         self._scheduled: list[dict[str, Any]] = []
         self._history: deque[dict[str, Any]] = deque(maxlen=120)
         self._in_maintenance: set[str] = set()
+        # Last reported values of the signals behind a DEGRADED or CRITICAL status, per robot.
+        self._held_signals: dict[str, dict[str, Any]] = {}
         self._seq = 0
         self._scoring_latencies_us: deque[float] = deque(maxlen=500)
         self._anomaly_latencies_us: deque[float] = deque(maxlen=500)
@@ -175,15 +180,41 @@ class FleetHealthEngine:
         self.detectors.append(detector)
 
     def ingest(self, sample: RobotHealthSample) -> dict[str, Any]:
-        """Store ``sample``, recompute score/anomalies/recommendations, return summary."""
+        """Store ``sample``, recompute score/anomalies/recommendations, return summary.
+
+        A sample need not carry every signal. A signal that caused a DEGRADED or CRITICAL
+        status is scored with its last reported value until it is reported again, so a
+        sample that leaves it out cannot lift the restriction.
+        """
+        if not sample.present_signals():
+            raise ValueError("a health sample needs at least one telemetry signal")
         self.store.record(sample)
+        held = {
+            name: value
+            for name, value in self._held_signals.get(sample.robot_id, {}).items()
+            if getattr(sample, name) is None
+        }
+        scored = replace(sample, **held) if held else sample
 
         t0 = time.perf_counter()
         assessment = compute_health_score(
-            sample, weights=self.policy.weights, thresholds=self.policy.thresholds
+            scored, weights=self.policy.weights, thresholds=self.policy.thresholds
         )
+        if held:
+            names = ", ".join(sorted(held))
+            assessment = replace(
+                assessment,
+                missing_signals=sample.missing_signals(),
+                reasons=(*assessment.reasons, f"not in this sample, last reported value used: {names}"),
+            )
         self._scoring_latencies_us.append((time.perf_counter() - t0) * 1e6)
         self.assessments[sample.robot_id] = assessment
+        if assessment.status in (HealthStatus.DEGRADED, HealthStatus.CRITICAL):
+            self._held_signals[sample.robot_id] = {
+                name: getattr(scored, name) for name in assessment.deductions
+            }
+        else:
+            self._held_signals.pop(sample.robot_id, None)
 
         hist = self.score_history.get(sample.robot_id)
         if hist is None:
@@ -280,6 +311,17 @@ class FleetHealthEngine:
             results.append(self.ingest(sample))
         return results
 
+    def forget_robot(self, robot_id: str) -> None:
+        """Drop the state of a robot that left the fleet; the maintenance history stays."""
+        self.store.forget(robot_id)
+        for table in (
+            self.assessments, self.score_history, self.active_anomalies,
+            self.recommendations, self._held_signals,
+        ):
+            table.pop(robot_id, None)  # type: ignore[attr-defined]
+        self._in_maintenance.discard(robot_id)
+        self._scheduled = [job for job in self._scheduled if job["robot_id"] != robot_id]
+
     def robot_status(self, robot_id: str) -> HealthStatus:
         a = self.assessments.get(robot_id)
         return HealthStatus.HEALTHY if a is None else a.status
@@ -304,6 +346,9 @@ class FleetHealthEngine:
             "created_at": round(timestamp, 2),
         }
         self._scheduled.append(job)
+        if len(self._scheduled) > _MAX_SCHEDULED_JOBS:
+            done = next((i for i, j in enumerate(self._scheduled) if j["status"] == "COMPLETED"), 0)
+            del self._scheduled[done]
         self._history.appendleft({
             "event_id": job["job_id"],
             "robot_id": robot_id,
@@ -450,6 +495,7 @@ class FleetHealthEngine:
             "scheduled": list(self._scheduled),
             "history": list(self._history),
             "in_maintenance": sorted(self._in_maintenance),
+            "held_signals": {rid: dict(v) for rid, v in sorted(self._held_signals.items())},
             "seq": self._seq,
         }
 
@@ -490,4 +536,8 @@ class FleetHealthEngine:
         self._scheduled = list(data.get("scheduled") or [])
         self._history = deque(list(data.get("history") or []), maxlen=120)
         self._in_maintenance = set(str(r) for r in (data.get("in_maintenance") or ()))
+        self._held_signals = {
+            str(rid): {str(k): v for k, v in signals.items()}
+            for rid, signals in (data.get("held_signals") or {}).items()
+        }
         self._seq = int(data.get("seq", 0))
