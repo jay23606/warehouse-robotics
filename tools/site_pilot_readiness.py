@@ -271,6 +271,7 @@ def evaluate(
         else:
             add(cid, True, f"{label}: {value}")
 
+    not_checked: list[str] = []
     checklist = record.get("site_survey_checklist")
     if isinstance(checklist, dict):
         incomplete = [k for k in SURVEY_CHECKLIST_ITEMS if checklist.get(k) is not True]
@@ -280,6 +281,10 @@ def evaluate(
             "site survey checklist complete"
             if not incomplete
             else f"incomplete site survey checklist item(s): {', '.join(incomplete)}",
+        )
+    else:
+        not_checked.append(
+            "site survey checklist not checked: record has no site_survey_checklist mapping"
         )
 
     report_path = Path(str(record.get("e3_report") or ""))
@@ -426,6 +431,13 @@ def evaluate(
                 if site_aisle >= e3_aisle
                 else f"site aisle {site_aisle:g} m is narrower than E3 minimum {e3_aisle:g} m",
             )
+        else:
+            missing_side = []
+            if e3_aisle is None:
+                missing_side.append("E3 report has no min_aisle_width_m")
+            if site_aisle is None:
+                missing_side.append("site record has no min_aisle_width_m")
+            not_checked.append("aisle width not checked: " + "; ".join(missing_side))
 
         if site_floors and site_payload is not None and site_speed is not None:
             uncovered = _uncovered_floors(e3.get("conditions"), site_floors, site_payload, site_speed)
@@ -460,6 +472,7 @@ def evaluate(
         warnings.append(f"{missions} paired mission(s); E4-T5 proposes at least 10")
     if repeats < 5:
         warnings.append(f"fewest repeats per class is {repeats}; E4-T5 proposes at least 5")
+    warnings.extend(not_checked)
 
     blocked_checks = [c["id"] for c in checks if c["status"] == "blocked"]
     reasons = [f"{c['id']}: {c['detail']}" for c in checks if c["status"] == "blocked"]
