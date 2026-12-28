@@ -282,6 +282,8 @@ def evaluate(
             if not incomplete
             else f"incomplete site survey checklist item(s): {', '.join(incomplete)}",
         )
+    elif checklist is not None:
+        add("SP-5c", False, "site survey checklist is present but not a mapping")
     else:
         not_checked.append(
             "site survey checklist not checked: record has no site_survey_checklist mapping"
@@ -295,6 +297,7 @@ def evaluate(
     e3_summary: dict = {"path": str(report_path)}
     if load_error or e3 is None:
         add("DOM-0", False, load_error or "E3 report unavailable")
+        not_checked.append("aisle width not checked: E3 report unavailable")
     else:
         e3_summary.update(
             {
@@ -434,9 +437,9 @@ def evaluate(
         else:
             missing_side = []
             if e3_aisle is None:
-                missing_side.append("E3 report has no min_aisle_width_m")
+                missing_side.append("E3 report has no usable min_aisle_width_m")
             if site_aisle is None:
-                missing_side.append("site record has no min_aisle_width_m")
+                missing_side.append("site record has no usable min_aisle_width_m")
             not_checked.append("aisle width not checked: " + "; ".join(missing_side))
 
         if site_floors and site_payload is not None and site_speed is not None:

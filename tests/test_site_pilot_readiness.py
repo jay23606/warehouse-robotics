@@ -540,6 +540,18 @@ class SitePilotEvalExtendedTest(unittest.TestCase):
             self.assertIn("aisle width not checked", warnings)
             self.assertIn("site survey checklist not checked", warnings)
 
+            # A width that is not a number cannot be compared either.
+            record["domain"]["min_aisle_width_m"] = "0.5 m"
+            report, code, _ = spr.evaluate(record, as_of=FIXED_NOW, fault_matrix_path=matrix)
+            self.assertEqual(code, 0)
+            self.assertIn("aisle width not checked", " | ".join(report["warnings"]))
+
+            # A checklist that is present but not a mapping must block, not warn.
+            record["site_survey_checklist"] = "complete"
+            report, code, _ = spr.evaluate(record, as_of=FIXED_NOW, fault_matrix_path=matrix)
+            self.assertNotEqual(code, 0)
+            self.assertIn("not a mapping", " ".join(str(c) for c in report["checks"]))
+
         # A negative downtime_s must refuse the E4 claim, not give availability 1.0.
         site = [
             {"task_id": f"t{i}", "source": "site", "duration_s": 100.0, "success": True, "downtime_s": -50.0}
