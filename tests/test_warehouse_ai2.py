@@ -286,6 +286,8 @@ class TestTwinEngineAndScenarios(unittest.TestCase):
         messages = [entry["message"] for entry in twin.v2_state()["events"]["activity"] if entry["kind"] == "inventory"]
         self.assertTrue(any("pickup NOT verified" in m and "missing 1" in m for m in messages), messages)
         self.assertFalse(any("verified pickup" in m for m in messages), messages)
+        # Nothing was loaded, so no delivery is verified either.
+        self.assertEqual(twin.v2_state()["inventory_summary"]["verified_deliveries"], 0)
 
     def test_dynamic_obstacle_reroutes_active_robot(self) -> None:
         _, service, sim, twin = _build_stack(2)
