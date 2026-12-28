@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.test_digital_twin_analytics import DigitalTwinAnalyticsTests
+from tests import test_digital_twin_analytics as analytics_tests
 from valtoryn_facility import twin_benchmarking as tb
 from valtoryn_facility.api import make_server
 from valtoryn_facility.dispatch import OrderRequest
@@ -123,7 +123,7 @@ class BenchmarkRunTests(unittest.TestCase):
 
 class CollectorTests(unittest.TestCase):
     def setUp(self):
-        self.svc, self.sim = DigitalTwinAnalyticsTests()._build_service(robot_count=2)
+        self.svc, self.sim = analytics_tests.DigitalTwinAnalyticsTests()._build_service(robot_count=2)
 
     def test_reassignment_events_are_counted_once(self):
         self.svc.coordinator.reassignment_events += [
@@ -182,7 +182,7 @@ class CollectorTests(unittest.TestCase):
 
 class BenchmarkHttpTests(unittest.TestCase):
     def setUp(self):
-        svc, _ = DigitalTwinAnalyticsTests()._build_service(robot_count=2)
+        svc, _ = analytics_tests.DigitalTwinAnalyticsTests()._build_service(robot_count=2)
         self.server = make_server(svc, host="127.0.0.1", port=0)
         thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         thread.start()
@@ -204,6 +204,8 @@ class BenchmarkHttpTests(unittest.TestCase):
             ("compare", {"configs": []}),
             ("compare", {"configs": [{}] * 9}),
             ("run", {"max_sim_time_s": 1e308}),
+            ("run", {"max_sim_time_s": 10**400}),
+            ("run", {"robot_count": 10**400}),
             ("run", {"routing_algorithm": "astar"}),
             ("run", {"facility_path": "/etc/hostname"}),
             ("run", {"name": 5}),

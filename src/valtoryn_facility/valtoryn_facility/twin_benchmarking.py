@@ -85,7 +85,7 @@ class BenchmarkConfig:
             ("max_sim_time_s", 1.0, MAX_SIM_TIME_S),
         ):
             value = getattr(self, name)
-            if not (math.isfinite(value) and low <= value <= high):
+            if not low <= value <= high:  # also refuses NaN
                 raise ValueError(f"{name} must be between {low} and {high}")
 
     def to_dict(self) -> dict[str, Any]:
