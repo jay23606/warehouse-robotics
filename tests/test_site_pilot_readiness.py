@@ -544,7 +544,10 @@ class SitePilotEvalExtendedTest(unittest.TestCase):
             record["domain"]["min_aisle_width_m"] = "0.5 m"
             report, code, _ = spr.evaluate(record, as_of=FIXED_NOW, fault_matrix_path=matrix)
             self.assertEqual(code, 0)
-            self.assertIn("aisle width not checked", " | ".join(report["warnings"]))
+            warnings = " | ".join(report["warnings"])
+            self.assertIn("aisle width not checked", warnings)
+            self.assertIn("not a finite number: '0.5 m'", warnings)
+            self.assertNotIn("has no min_aisle_width_m", warnings)
 
             # A checklist that is present but not a mapping must block, not warn.
             record["site_survey_checklist"] = "complete"
