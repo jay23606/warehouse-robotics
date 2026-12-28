@@ -68,6 +68,7 @@ class DigitalTwinAnalyticsTests(unittest.TestCase):
         collector = DigitalTwinCollector()
         for _ in range(240):
             sim.step_once()
+            collector.track_distance(svc)
             collector.record_tick(svc)
             if svc.coordinator.analytics()["orders"]["completed"] >= 1:
                 break
@@ -78,7 +79,7 @@ class DigitalTwinAnalyticsTests(unittest.TestCase):
         self.assertGreaterEqual(metrics["tasks_completed"], 1)
         self.assertGreater(metrics["task_completion_rate_pct"], 0.0)
         self.assertGreater(metrics["fleet_throughput_per_hr"], 0.0)
-        self.assertGreaterEqual(metrics["total_travel_distance_m"], 0.0)
+        self.assertGreater(metrics["total_travel_distance_m"], 0.0)
         self.assertGreaterEqual(metrics["total_energy_wh"], 0.0)
         self.assertIn("robot_idle_time_s", metrics)
         self.assertIn("charging_time_s", metrics)

@@ -76,6 +76,8 @@ class BenchmarkConfig:
         ):
             if getattr(self, name) not in allowed:
                 raise ValueError(f"unknown {name} {getattr(self, name)!r}; expected one of {allowed}")
+        if any(type(n) is not int for n in (self.robot_count, self.task_count, self.seed)):
+            raise ValueError("robot_count, task_count and seed must be whole numbers")
         for name, low, high in (
             ("robot_count", 1, MAX_ROBOTS),
             ("task_count", 1, MAX_TASKS),
@@ -265,7 +267,9 @@ def strategy_suite(**workload: Any) -> list[BenchmarkConfig]:
         replace(base, name="congestion_rerouting", routing_algorithm="congestion_astar"),
         replace(base, name="reactive_charging", charging_strategy="reactive_low"),
         replace(base, name="fifo_traffic", traffic_strategy="fifo_basic"),
-        replace(base, name="one_more_robot", robot_count=base.robot_count + 1),
+        replace(base, name="one_more_robot", robot_count=base.robot_count + 1)
+        if base.robot_count < MAX_ROBOTS
+        else replace(base, name="one_fewer_robot", robot_count=base.robot_count - 1),
     ]
 
 
@@ -275,8 +279,8 @@ def compare_benchmarks(
     """Execute multiple benchmark configs and produce a ranked performance comparison."""
     if not configs:
         raise ValueError("at least one BenchmarkConfig is required")
-    if len({(c.facility_path, c.task_count, c.seed, c.max_sim_time_s) for c in configs}) > 1:
-        raise ValueError("compared configurations need the same facility, task count, seed and time limit")
+    if len({(c.facility_path, c.task_count, c.seed, c.sim_dt_s, c.max_sim_time_s) for c in configs}) > 1:
+        raise ValueError("compared configurations need the same facility, task count, seed, time step and limit")
     t_wall0 = time.perf_counter()
     reports = []
     for config in configs:
@@ -352,7 +356,7 @@ _CSV_FIELDS = (
 
 def _csv_cell(value: Any) -> Any:
     """Keep text that starts like a formula from being evaluated by a spreadsheet."""
-    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
+    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
         return "'" + value
     return value
 

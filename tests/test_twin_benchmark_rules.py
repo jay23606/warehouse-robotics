@@ -13,6 +13,7 @@ from unittest import mock
 from tests.test_digital_twin_analytics import DigitalTwinAnalyticsTests
 from valtoryn_facility import twin_benchmarking as tb
 from valtoryn_facility.api import make_server
+from valtoryn_facility.dispatch import OrderRequest
 from valtoryn_facility.robot_lifecycle import (
     EVENT_ROBOT_UNAVAILABLE,
     EVENT_TASK_REASSIGNED,
@@ -21,6 +22,7 @@ from valtoryn_facility.robot_lifecycle import (
 from valtoryn_facility.twin_benchmark_analytics import (
     DigitalTwinCollector,
     compute_performance_metrics,
+    detect_bottlenecks,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -86,6 +88,8 @@ class BenchmarkRunTests(unittest.TestCase):
             {"sim_dt_s": 0.001},
             {"robot_count": 0},
             {"task_count": 201},
+            {"task_count": 2.5},
+            {"seed": 1.5},
         ):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 tb.BenchmarkConfig(**bad)
@@ -93,6 +97,12 @@ class BenchmarkRunTests(unittest.TestCase):
     def test_a_comparison_needs_one_workload(self):
         with self.assertRaisesRegex(ValueError, "same facility"):
             tb.compare_benchmarks([tb.BenchmarkConfig(task_count=2), tb.BenchmarkConfig(task_count=3)])
+        with self.assertRaisesRegex(ValueError, "same facility"):
+            tb.compare_benchmarks([tb.BenchmarkConfig(sim_dt_s=0.5), tb.BenchmarkConfig(sim_dt_s=1.0)])
+
+    def test_the_suite_stays_within_the_robot_limit(self):
+        suite = tb.strategy_suite(robot_count=tb.MAX_ROBOTS)
+        self.assertEqual({c.robot_count for c in suite}, {tb.MAX_ROBOTS, tb.MAX_ROBOTS - 1})
 
     def test_only_layouts_in_the_facilities_folder_are_opened(self):
         with tempfile.NamedTemporaryFile(suffix=".yaml") as outside:
@@ -105,9 +115,9 @@ class BenchmarkRunTests(unittest.TestCase):
             tb.run_simulation_benchmark(tb.BenchmarkConfig(), wall_budget_s=0.0)
 
     def test_csv_text_cannot_become_a_spreadsheet_formula(self):
-        text = tb.export_report_csv([{"name": "=HYPERLINK(1)", "algorithm": "@x", "completed_tasks": -1}])
+        text = tb.export_report_csv([{"name": "=HYPERLINK(1)", "algorithm": " @x", "completed_tasks": -1}])
         self.assertIn("'=HYPERLINK(1)", text)
-        self.assertIn("'@x", text)
+        self.assertIn("' @x", text)
         self.assertIn(",-1,", text)
 
 
@@ -124,6 +134,32 @@ class CollectorTests(unittest.TestCase):
         collector.record_tick(self.svc)
         sample = collector.record_tick(self.svc)
         self.assertEqual((sample.reassignments, sample.robot_failures), (1, 1))
+        live = compute_performance_metrics(self.svc)
+        self.assertEqual((live["reassignment_events"], live["robot_failures"]), (1, 1))
+
+    def test_events_are_counted_after_the_coordinator_dropped_old_ones(self):
+        events = self.svc.coordinator.reassignment_events
+        collector = DigitalTwinCollector()
+        events += [ReassignmentEvent(EVENT_TASK_REASSIGNED, float(i), "amr_01") for i in range(3)]
+        collector.record_tick(self.svc)
+        events.append(ReassignmentEvent(EVENT_TASK_REASSIGNED, 3.0, "amr_01"))
+        del events[0]  # the coordinator keeps a limited number of events
+        self.assertEqual(collector.record_tick(self.svc).reassignments, 4)
+
+    def test_a_rejected_order_does_not_raise_the_average_wait(self):
+        coord = self.svc.coordinator
+        coord.analytics(0.0)
+        for i, node in enumerate(("pick_1", "nowhere")):
+            coord.submit(
+                OrderRequest(f"o-{i}", f"k-{i}", "move_pallet", ("no.such.capability",), node, "drop_1"), 10.0
+            )
+        # One order has waited 0 s and one task in the backlog 10 s. The rejected order never waited.
+        self.assertEqual(compute_performance_metrics(self.svc, waiting_tasks=1)["avg_queue_wait_s"], 5.0)
+
+    def test_a_congested_lane_is_a_bottleneck(self):
+        edge = {"edge_id": "e_1", "wait_events": 4, "wait_time_s": 7.5}
+        found = detect_bottlenecks({"raw_bottlenecks": {"nodes": [], "edges": [edge]}})
+        self.assertEqual([(b["kind"], b["target"]) for b in found], [("congested_area", "e_1")])
 
     def test_charging_stations_are_reported(self):
         stations = compute_performance_metrics(self.svc)["charging_stations"]
@@ -140,6 +176,8 @@ class CollectorTests(unittest.TestCase):
         )
         self.assertGreater(robot["orders_completed"], 1)
         self.assertGreaterEqual(robot["distance_m"], shortest * robot["orders_completed"])
+        fastest = max(facility.effective_speed(e) for e in facility.edges.values())
+        self.assertLessEqual(robot["distance_m"], fastest * report["total_sim_duration_s"])
 
 
 class BenchmarkHttpTests(unittest.TestCase):

@@ -4,9 +4,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from .coordinator import OrderState
 from .robot_lifecycle import (
     EVENT_ROBOT_UNAVAILABLE,
     EVENT_TASK_REASSIGNED,
+    ReassignmentEvent,
 )
 
 
@@ -49,7 +51,7 @@ class DigitalTwinCollector:
     reassignment_events: int = 0
     robot_failures: int = 0
     _trips: dict[str, tuple[Any, float]] = field(default_factory=dict)
-    _events_read: int = 0
+    _last_event: ReassignmentEvent | None = None
 
     def track_distance(self, service: Any) -> None:
         """Add up the distance driven. Call after every simulation step: each trip has its own mover."""
@@ -72,11 +74,17 @@ class DigitalTwinCollector:
             positions[rid] = str(robot.at_node)
             batteries[rid] = round(float(robot.battery), 4)
 
-        # The coordinator only appends events, so everything after the last read is new.
-        for ev in coord.reassignment_events[self._events_read :]:
-            self.reassignment_events += ev.event_type == EVENT_TASK_REASSIGNED
-            self.robot_failures += ev.event_type == EVENT_ROBOT_UNAVAILABLE
-        self._events_read = len(coord.reassignment_events)
+        # The coordinator appends events and drops the oldest ones: read back to the last one seen.
+        new_events: list[ReassignmentEvent] = []
+        for ev in reversed(coord.reassignment_events):
+            if ev is self._last_event:
+                break
+            new_events.append(ev)
+        if new_events:
+            self._last_event = new_events[0]
+        reassigned, failures = _count_events(new_events)
+        self.reassignment_events += reassigned
+        self.robot_failures += failures
 
         orders = an["orders"]
         fleet = an["fleet"]
@@ -94,6 +102,12 @@ class DigitalTwinCollector:
         )
         self.samples.append(sample)
         return sample
+
+
+def _count_events(events: list[ReassignmentEvent]) -> tuple[int, int]:
+    """Return the number of reassigned tasks and of robots that became unavailable."""
+    kinds = [ev.event_type for ev in events]
+    return kinds.count(EVENT_TASK_REASSIGNED), kinds.count(EVENT_ROBOT_UNAVAILABLE)
 
 
 def compute_performance_metrics(
@@ -164,8 +178,14 @@ def compute_performance_metrics(
             }
         )
 
-    waits = float(orders["avg_queue_wait_s"]) * int(orders["total"]) + window_s * waiting_tasks
-    avg_queue_wait = round(waits / total_orders, 3) if total_orders else 0.0
+    # The coordinator's average covers started and pending orders, not rejected ones.
+    waited = sum(o.started_at is not None or o.state is OrderState.PENDING for o in coord.orders)
+    waits = float(orders["avg_queue_wait_s"]) * waited + window_s * waiting_tasks
+    avg_queue_wait = round(waits / max(1, waited + waiting_tasks), 3)
+    if collector is None:
+        reassigned, robot_failures = _count_events(coord.reassignment_events)
+    else:
+        reassigned, robot_failures = collector.reassignment_events, collector.robot_failures
 
     return {
         "sim_duration_s": round(window_s, 3),
@@ -191,8 +211,8 @@ def compute_performance_metrics(
         "waiting_time_s": float(fleet["total_wait_s"]),
         "avg_queue_wait_s": avg_queue_wait,
         "active_deadlocks": int(fleet["active_deadlocks"]),
-        "reassignment_events": collector.reassignment_events if collector else 0,
-        "robot_failures": collector.robot_failures if collector else 0,
+        "reassignment_events": reassigned,
+        "robot_failures": robot_failures,
         "charging_stations": coord.charging_snapshot()["stations"],
         "robots": per_robot,
         "raw_bottlenecks": an["bottlenecks"],
@@ -209,7 +229,9 @@ def detect_bottlenecks(
     raw_bn = metrics.get("raw_bottlenecks") or {}
 
     # 1. Frequently congested warehouse areas (nodes and edges)
-    for node in raw_bn.get("nodes", [])[:10]:
+    areas = [(str(n["node_id"]), str(n.get("node_type", "node")), n) for n in raw_bn.get("nodes", [])[:10]]
+    areas += [(str(e["edge_id"]), "lane", e) for e in raw_bn.get("edges", [])[:10]]
+    for area_id, area_type, node in areas:
         ev_cnt = int(node.get("wait_events", 0))
         wait_s = float(node.get("wait_time_s", 0.0))
         if ev_cnt >= cfg.congestion_wait_events_min or wait_s >= cfg.congestion_wait_time_s_min:
@@ -217,10 +239,10 @@ def detect_bottlenecks(
                 {
                     "kind": "congested_area",
                     "severity": "high" if wait_s >= cfg.congestion_wait_time_s_min * 2 else "medium",
-                    "target": str(node["node_id"]),
+                    "target": area_id,
                     "metric_value": round(wait_s, 2),
                     "threshold": cfg.congestion_wait_time_s_min,
-                    "explanation": f"Area `{node['node_id']}` ({node.get('node_type', 'node')}) experienced {ev_cnt} wait event(s) totaling {wait_s:.1f}s.",
+                    "explanation": f"Area `{area_id}` ({area_type}) experienced {ev_cnt} wait event(s) totaling {wait_s:.1f}s.",
                     "improvement": "Enable congestion-aware routing, widen single-lane corridors, or stagger dispatch.",
                 }
             )

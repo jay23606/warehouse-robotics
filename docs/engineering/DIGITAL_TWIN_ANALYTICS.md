@@ -33,8 +33,8 @@ All tasks exist from the start. A task waits until the allocator finds a free ro
 time counts as waiting time. Robots start with 92 %, 60 % and 33 % battery in turn. The same
 configuration always gives the same result, apart from the report ID and the computing time.
 
-A comparison is only accepted when all configurations use the same layout, number of tasks, seed and
-time limit. The default comparison changes one setting at a time against the baseline.
+A comparison is only accepted when all configurations use the same layout, number of tasks, seed,
+time step and time limit. The default comparison changes one setting at a time against the baseline.
 
 ## HTTP routes
 
