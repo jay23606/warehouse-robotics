@@ -291,11 +291,21 @@ class ReservationLedger:
                 self._persist_reservation(target)
             else:
                 deduct = min(qty, item.quantity)
+            missing = qty - deduct
             item.quantity = max(0, item.quantity - deduct)
             item.updated_at = ts
             self.inventory._persist_item(item)
-            if task_id:
-                self.inventory._verified_pickups[task_id] = sku_clean
+            if missing:
+                if task_id:
+                    self.inventory._short_pickups[task_id] = sku_clean
+                note = (
+                    f"Committed {deduct}x {sku_clean} for {order_id}; "
+                    f"requested {qty}x, missing {missing}; not verified"
+                )
+            else:
+                if task_id:
+                    self.inventory._verified_pickups[task_id] = sku_clean
+                note = f"Committed {deduct}x {sku_clean} for {order_id}"
             mov = StockMovement(
                 movement_id=self.inventory._next_mov_id(),
                 timestamp=ts,
@@ -307,8 +317,8 @@ class ReservationLedger:
                 order_id=task_id or order_id,
                 location_node=location_node,
                 barcode_scanned=item.barcode,
-                verified=True,
-                note=f"Committed {deduct}x {sku_clean} for {order_id}",
+                verified=missing == 0,
+                note=note,
             )
             self.inventory._record_movement(mov)
             return mov

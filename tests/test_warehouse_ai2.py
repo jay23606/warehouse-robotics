@@ -229,6 +229,20 @@ class TestInventoryManager(unittest.TestCase):
         )
         self.assertEqual(inv.items["SKU-102"].quantity, 7)
 
+        # A customer-order pick that takes less than requested is not verified.
+        inv.items["SKU-102"].quantity = 3
+        short_mov = ReservationLedger(inv).commit_pick(
+            order_id="co-short", sku="SKU-102", quantity=5, task_id="ord-short-co",
+            robot_id="amr_01", location_node="pick_1", timestamp=7.0,
+        )
+        self.assertIsNotNone(short_mov)
+        self.assertFalse(short_mov.verified)
+        self.assertEqual(short_mov.delta, -3)
+        self.assertIn("missing 2", short_mov.note)
+        self.assertIn("ord-short-co", inv._short_pickups)
+        self.assertNotIn("ord-short-co", inv._verified_pickups)
+        self.assertEqual(inv.items["SKU-102"].quantity, 0)
+
 
 class TestTwinEngineAndScenarios(unittest.TestCase):
     def test_task_lifecycle_energy_and_inventory_verification(self) -> None:
