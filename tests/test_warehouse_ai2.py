@@ -243,6 +243,15 @@ class TestInventoryManager(unittest.TestCase):
         self.assertNotIn("ord-short-co", inv._verified_pickups)
         self.assertEqual(inv.items["SKU-102"].quantity, 0)
 
+        # Stock below zero counts as empty.
+        inv.items["SKU-102"].quantity = -3
+        empty_mov = ReservationLedger(inv).commit_pick(
+            order_id="co-negative", sku="SKU-102", quantity=5, task_id="ord-negative-co",
+            robot_id="amr_01", location_node="pick_1", timestamp=8.0,
+        )
+        self.assertEqual(empty_mov.delta, 0)
+        self.assertIn("missing 5", empty_mov.note)
+
 
 class TestTwinEngineAndScenarios(unittest.TestCase):
     def test_task_lifecycle_energy_and_inventory_verification(self) -> None:

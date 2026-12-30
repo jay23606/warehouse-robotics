@@ -283,14 +283,14 @@ class ReservationLedger:
                 return None
             if target is not None:
                 remaining = max(0, target.quantity - target.committed_qty)
-                deduct = min(qty, remaining, item.quantity)
+                deduct = min(qty, remaining, max(0, item.quantity))
                 target.committed_qty += deduct
                 target.updated_at = ts
                 if target.committed_qty >= target.quantity:
                     target.status = "COMMITTED"
                 self._persist_reservation(target)
             else:
-                deduct = min(qty, item.quantity)
+                deduct = min(qty, max(0, item.quantity))
             missing = qty - deduct
             item.quantity = max(0, item.quantity - deduct)
             item.updated_at = ts
